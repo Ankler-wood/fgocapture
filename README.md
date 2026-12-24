@@ -1,5 +1,11 @@
 # FGO 三服模拟器抓包 → Chaldea 导入文件
 
+## v1.0.6 修复（2026-12-24）：随包内置 adb，修复朋友机找不到 adb
+
+- **根因**：v1.0.4/v1.0.5 发布包没有随包带 adb。朋友运行时由启动器解包到 `%LOCALAPPDATA%\FGOCapture\app-...\FGOCapture.exe`，而程序只按模拟器安装位置/运行进程/注册表/扫盘找 adb；当本机没有全局 adb，且 MuMu 新安装路径为 `...\Netease\MuMu Player 12\shell\adb.exe`（带空格）或使用 `MuMuNx*` 新进程名时，原有路径与进程正则都漏掉，最终直接报「没找到 adb」。
+- **修复**：把 Android Platform-Tools 的 `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`（`tools\vendor\adb\`，adb 36.0.0）打进载荷，`find_adb` 在用户外层目录没有自定义 adb 时优先使用载荷内置 adb；同时补全 MuMu Player 12 空格路径、BlueStacks/MEmu/GameLoop 等默认位置、注册表 DisplayIcon/UninstallString、桌面/开始菜单快捷方式；启动器解包目录改为 `app-<载荷长度>-<哈希前8位>`，避免同长度旧载荷复用旧目录。
+- **新包**：本地已构建 `FGOCapture-v1.0.6.zip`（见下方校验值；已发布至 GitHub Releases；百度网盘暂未同步）。
+
 ## 下载（普通用户）
 
 到 [Releases](https://github.com/Ankler-wood/fgocapture/releases/latest) 下载 **FGOCapture.exe + readme.txt** 两个文件即可，
@@ -11,13 +17,14 @@ GitHub 在大陆访问慢，可以把同样的文件放一份到网盘，链接�
 
 | 网盘 | 链接 | 提取码 | 文件 |
 |---|---|---|---|
-| 百度网盘 | [pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q](https://pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q?pwd=5y98) | `5y98` | 分享名「fgo一键抓包」：`FGOCapture-v1.0.5.zip`（内含 exe + readme.txt） |
+| 百度网盘 | [pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q](https://pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q?pwd=5y98) | `5y98` | 旧版分享记录（`FGOCapture-v1.0.5.zip`，内含 exe + readme.txt）；v1.0.6 已发布至 GitHub Releases，网盘暂未同步，上传时请用新文件名 |
 
 网盘传的是 **zip**（避免平台对 .exe 的拦截）。解压后先核对：
 
-- `FGOCapture-v1.0.5.zip` 的 SHA-256：`802dd2a920078224aa0c6ed435568a50b22e62fbe5ab359219ca6e2280e67418`
-- 里面 `FGOCapture.exe` 的 SHA-256：`38e9b939eb24202f7b4fd67e922118184c2fe47edad1d2e31c63c4949239f442`
+- 本地新包 `FGOCapture-v1.0.6.zip`（2026-12-24 构建）SHA-256：`96c99c4d68ab778b7a7e264cb9ddd35fbac1696794966073e627699ab2f48f4b`
+- 里面 `FGOCapture.exe` 的 SHA-256：`5fa978b1dab79756eaf606baa3c809cbd3d776ab580be1193e37d43b038742e2`
 - 签名证书指纹：`2F68AC2B254BD0B848D6F654F9129E0AD5516FE4`
+- 旧版 `FGOCapture-v1.0.5.zip` 稳定记录：zip SHA-256 `802dd2a920078224aa0c6ed435568a50b22e62fbe5ab359219ca6e2280e67418`，exe SHA-256 `38e9b939eb24202f7b4fd67e922118184c2fe47edad1d2e31c63c4949239f442`
 
 核对方法：解压后跑 `FGOCapture.exe --verify`，或 PowerShell 里
 `Get-FileHash .\FGOCapture.exe -Algorithm SHA256`。
@@ -55,7 +62,7 @@ FGOCapture.exe --verify     :: 自检：文件 SHA-256、内置数据校验、�
 
 细节：
 
-- **第一次运行**会先解包到 `%LOCALAPPDATA%\FGOCapture\app-<版本>`（2~3 秒），之后每次启动
+- **第一次运行**会先解包到 `%LOCALAPPDATA%\FGOCapture\app-<载荷长度>-<哈希前8位>`（2~3 秒），之后每次启动
   只加载不解包，很快；想改解包位置就设环境变量 `FGO_CAPTURE_HOME`。
 - `conf\`（抓包证书）和 `out\`（抓包结果）会生成在**exe 旁边**，整个文件夹拷走就能带走历史记录。
 - 支持参数：`FGOCapture.exe --list`、`--clean`、`--only jp`、`--duration 120` …（同下面第六节）。
@@ -74,7 +81,7 @@ FGOCapture.exe --verify     :: 自检：文件 SHA-256、内置数据校验、�
    - 夜神：`设置 → 通用设置 → 开启 root`
 2. **模拟器重启后要重跑一次脚本**（证书是 bind mount 挂上去的，重启就没了，脚本每次
    启动会自动重挂）。
-3. 用**模拟器自带的 adb**（雷电在安装目录里就有 `adb.exe`；脚本会自动找到）。
+3. **v1.0.6 已内置 adb**（位于载荷 `_internal\adb\`，不依赖全局 adb / PATH / 模拟器安装位置）；源码模式仍可自动探测模拟器自带 adb，也可用 `--adb` 手动指定。
 4. Python 3.9+（推荐 3.10–3.13）。
 
 三个服的 `targetSdk` 分别是 30 / 33 / 36，都 ≥ 24，所以**用户证书无效，必须系统证书** ——
@@ -384,13 +391,15 @@ run.bat --clean
   或解包目录没权限（`%LOCALAPPDATA%` 被限制时设 `FGO_CAPTURE_HOME` 换个位置）。
 
 **5.6 提示「没找到 adb.exe」**
-程序会按这个顺序找：`--adb` 参数 → 程序旁边的 `adb.exe` → PATH → 已知安装位置 →
-**正在运行的模拟器进程** → 卸载表里的安装目录 → 各盘按目录名扫一遍。
-如果还是没找到（比如装在 `D:\安装程序\雷电模拟器9\` 这种自定义路径、且模拟器没开）：
+v1.0.6 起程序优先使用随发布包内置的 adb（在 `%LOCALAPPDATA%\FGOCapture\app-...\_internal\adb\adb.exe`，
+解包路径不影响查找）；若外层 `FGOCapture.exe` 旁放了 `adb.exe` 则优先用外层自定义版本。
+仍找不到时才按 `--adb` → PATH → 已知安装位置（含 `MuMu Player 12` 空格路径、BlueStacks/MEmu/GameLoop）→
+正在运行的模拟器进程（含 `MuMuNx*`/`BlueStacks` 等）→ 卸载表 → 桌面/开始菜单快捷方式 → 各盘目录扫一遍。
+若内置 adb 缺失/被拦截，可重新下载完整发布包，或用 `--adb "D:\安装程序\雷电模拟器9\adb.exe"` 指定。
 
-1. 把模拟器目录里的 `adb.exe` 复制到 `FGOCapture.exe` 旁边，再运行（最省事）；
-2. 或者 `FGOCapture.exe --adb "D:\安装程序\雷电模拟器9\adb.exe"`；
-3. 或者先把模拟器启动起来，程序会从运行中的进程推断路径。
+1. 重新下载完整发布包（内置 adb 与 DLL，v1.0.6 起无需自己放 adb）；
+2. 或把模拟器目录里的 `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll` 放到外层 `FGOCapture.exe` 旁边；
+3. 或用 `FGOCapture.exe --adb "D:\安装程序\雷电模拟器9\adb.exe"` 指定。
 
 **6. 端口被占用**
 `--port-base 9081`。

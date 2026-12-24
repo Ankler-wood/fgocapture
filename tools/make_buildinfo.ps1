@@ -13,7 +13,7 @@ if (-not $OutPath)      { $OutPath = Join-Path $tools 'BuildInfo.cs' }
 
 $hash  = (Get-FileHash $ZipPath -Algorithm SHA256).Hash.ToLower()
 $stamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-$ver   = '1.0.2-' + (Get-Date).ToString('yyyyMMdd-HHmm')
+$ver   = '1.0.6-' + (Get-Date).ToString('yyyyMMdd-HHmm')
 
 $thumb = ''
 try {

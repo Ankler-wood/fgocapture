@@ -1,32 +1,39 @@
 @echo off
-chcp 65001 >nul
+rem encoding: GBK-936 + CRLF. Do not re-save as UTF-8 or LF.
 setlocal
 cd /d "%~dp0"
 
-rem æ‰“æˆä¸€ä¸ª exe + ä¸€ä¸ªè¯´æ˜æ–‡æœ¬ï¼š
-rem   PyInstaller onedir -> app.zip -> BuildInfo.csï¼ˆè½½è·å“ˆå¸Œ/ç‰ˆæœ¬/è¯ä¹¦æŒ‡çº¹ï¼‰
-rem   -> å†…åµŒæ•™ç¨‹ -> ç¼–è¯‘ FGOCapture.exe -> ç­¾åï¼ˆæœ‰è¯ä¹¦æ—¶ï¼‰-> ç”Ÿæˆ ä½¿ç”¨è¯´æ˜.txt
+rem ´ò³ÉÒ»¸ö exe + Ò»¸öËµÃ÷ÎÄ±¾£º
+rem   PyInstaller onedir -> app.zip -> BuildInfo.cs£¨ÔØºÉ¹şÏ£/°æ±¾/Ö¤ÊéÖ¸ÎÆ£©
+rem   -> ÄÚÇ¶½Ì³Ì -> ±àÒë FGOCapture.exe -> Ç©Ãû£¨ÓĞÖ¤ÊéÊ±£©-> Éú³É Ê¹ÓÃËµÃ÷.txt
 
 if not exist ".venv\Scripts\python.exe" (
-  echo [!] Run setup_env.bat first / å…ˆåŒå‡» setup_env.bat
+  echo [!] Run setup_env.bat first / ÏÈË«»÷ setup_env.bat
   pause
   exit /b 1
 )
 
 set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if not exist "%CSC%" (
-  echo [!] csc.exe not found / æ‰¾ä¸åˆ° C# ç¼–è¯‘å™¨
+  echo [!] csc.exe not found / ÕÒ²»µ½ C# ±àÒëÆ÷
   pause
   exit /b 1
 )
 
-echo [1/7] install pyinstaller ...
-.venv\Scripts\python.exe -m pip install pyinstaller >nul
-if errorlevel 1 goto :fail
+echo [1/7] check pyinstaller ...
+.venv\Scripts\python.exe -c "import PyInstaller" >nul 2>nul
+if errorlevel 1 (
+  .venv\Scripts\python.exe -m pip install pyinstaller >nul
+  if errorlevel 1 goto :fail
+)
 
 echo [2/7] pyinstaller (onedir) ...
+if not exist "tools\vendor\adb\adb.exe" (
+  echo [!] tools\vendor\adb\adb.exe not found - bundled adb missing
+  goto :fail
+)
 set FGO_ONEDIR=1
-.venv\Scripts\pyinstaller.exe FGOCapture.spec --noconfirm --clean --log-level ERROR
+.venv\Scripts\python.exe -m PyInstaller FGOCapture.spec --noconfirm --clean --log-level ERROR
 if errorlevel 1 goto :fail
 set FGO_ONEDIR=
 if not exist "dist\FGOCapture\FGOCapture.exe" goto :fail
@@ -61,19 +68,19 @@ if not exist "FGOCapture.exe" goto :fail
 echo [6/7] sign (only if the cert exists) ...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object { $_.Subject -eq 'CN=FGOCapture Self-Signed (integrity only)' }) { & '.\tools\sign_exe.ps1' } else { Write-Host '    no cert, skip signing (run tools\sign_exe.ps1 once to create it)' }"
 
-echo [7/7] write ä½¿ç”¨è¯´æ˜.txt ...
+echo [7/7] write Ê¹ÓÃËµÃ÷.txt ...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$h=(Get-FileHash 'FGOCapture.exe' -Algorithm SHA256).Hash.ToLower(); & '.\tools\make_tutorial.ps1' -Mode final -Sha256 $h; Set-Content 'FGOCapture.exe.sha256' ($h + '  FGOCapture.exe') -Encoding ASCII; Write-Host ('    exe sha256 = ' + $h)"
 
 echo.
-echo [OK] äº¤ä»˜ç‰©ï¼ˆå‘ç»™åˆ«äººåªéœ€è¦è¿™ä¸¤ä¸ªï¼‰ï¼š
+echo [OK] ½»¸¶Îï£¨·¢¸ø±ğÈËÖ»ĞèÒªÕâÁ½¸ö£©£º
 echo      FGOCapture.exe
-echo      ä½¿ç”¨è¯´æ˜.txt
-for %%f in ("FGOCapture.exe") do echo      exe å¤§å° %%~zf å­—èŠ‚
+echo      Ê¹ÓÃËµÃ÷.txt
+for %%f in ("FGOCapture.exe") do echo      exe ´óĞ¡ %%~zf ×Ö½Ú
 pause
 exit /b 0
 
 :fail
 echo.
-echo [!] build failed / æ‰“åŒ…å¤±è´¥ï¼Œçœ‹ä¸Šé¢æŠ¥é”™
+echo [!] build failed / ´ò°üÊ§°Ü£¬¿´ÉÏÃæ±¨´í
 pause
 exit /b 1

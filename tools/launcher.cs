@@ -24,6 +24,9 @@ internal static class Launcher
         try { Console.OutputEncoding = Encoding.UTF8; }
         catch { /* 忽略 */ }
 
+        // 双击运行（无参数）时，退出前必须停一下，否则窗口一闪而过看不到任何提示
+        bool interactive = args.Length == 0 || Array.IndexOf(args, "--pause") >= 0;
+
         try
         {
             Assembly asm = Assembly.GetExecutingAssembly();
@@ -40,6 +43,7 @@ internal static class Launcher
                 if (res == null)
                 {
                     Console.Error.WriteLine("[!] 启动器损坏：找不到内嵌数据");
+                    PauseIfInteractive(interactive);
                     return 3;
                 }
                 using (var ms = new MemoryStream())
@@ -74,6 +78,7 @@ internal static class Launcher
             {
                 Console.Error.WriteLine("[!] 完整性校验失败：内嵌数据与构建记录不一致。");
                 Console.Error.WriteLine("    这个 exe 可能被人改过，请不要运行，去找发给你的人重新要一份。");
+                PauseIfInteractive(interactive);
                 return 5;
             }
 
@@ -84,7 +89,8 @@ internal static class Launcher
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "FGOCapture");
             }
-            string appDir = Path.Combine(baseDir, "app-" + payload.Length);
+            string appDir = Path.Combine(baseDir,
+                "app-" + payload.Length + "-" + payloadHash.Substring(0, 8).ToLowerInvariant());
             string target = Path.Combine(appDir, MainExe);
 
             if (!File.Exists(target))
@@ -113,6 +119,13 @@ internal static class Launcher
             using (Process p = Process.Start(psi))
             {
                 p.WaitForExit();
+                if (interactive)
+                {
+                    Console.WriteLine();
+                    Console.WriteLine("程序已退出（退出码 " + p.ExitCode + "）。");
+                    Console.WriteLine("如果有报错，日志在 exe 旁边的 logs\\ 目录里。");
+                    PauseIfInteractive(true);
+                }
                 return p.ExitCode;
             }
         }
@@ -120,8 +133,18 @@ internal static class Launcher
         {
             Console.Error.WriteLine("[!] 启动失败：" + ex.Message);
             Console.Error.WriteLine(ex);
+            PauseIfInteractive(interactive);
             return 4;
         }
+    }
+
+    private static void PauseIfInteractive(bool interactive)
+    {
+        if (!interactive) return;
+        Console.WriteLine();
+        Console.WriteLine("按任意键关闭窗口 ...");
+        try { Console.ReadKey(true); }
+        catch { /* 没有控制台输入时直接返回 */ }
     }
 
     private static int PrintTutorial(Assembly asm)
