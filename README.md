@@ -8,7 +8,7 @@
 
 ## 下载（普通用户）
 
-到 [Releases](https://github.com/Ankler-wood/fgocapture/releases/latest) 下载 **FGOCapture.exe + readme.txt** 两个文件即可，
+到 [Releases](https://github.com/Ankler-wood/fgocapture/releases/latest) 下载 **`FGOCapture-v1.0.6.zip`** 并解压（内含 **`FGOCapture.exe` + `readme.txt`** 两个文件）即可，
 不需要 Python、不需要编译。想自己打包或改代码，看下面第二节。
 
 ### 国内网盘镜像（可选）
@@ -47,16 +47,16 @@ GitHub 在大陆访问慢，可以把同样的文件放一份到网盘，链接�
 
 ## 零、直接用 exe（推荐，零安装）
 
-**发给别人的只需要两个文件：`FGOCapture.exe` + `readme.txt`。**
+**解压 `FGOCapture-v1.0.6.zip` 后只需里面的两个文件：`FGOCapture.exe` + `readme.txt`**（发给别人直接发 zip 包即可）。
 
-exe 是自包含单文件（约 33 MB），**不需要 Python、不需要装依赖**；教程和校验信息也都在里面：
+exe 是自包含单文件（已内置 adb，约 36 MB），**不需要 Python、不需要装依赖**；教程和校验信息也都在里面：
 
 ```bat
 FGOCapture.exe --tutorial   :: 打印使用说明（不用打开 txt 也能看）
 FGOCapture.exe --verify     :: 自检：文件 SHA-256、内置数据校验、签名证书指纹
 ```
 
-1. 把 `FGOCapture.exe` 拷到任意目录（比如桌面新建的 `FGO抓包` 文件夹）；
+1. 把下载的 `FGOCapture-v1.0.6.zip` 解压到任意目录（比如桌面新建的 `FGO抓包` 文件夹）；
 2. 打开三个模拟器后，**双击它**；
 3. 按窗口提示进游戏 → 拿导入文件。
 
