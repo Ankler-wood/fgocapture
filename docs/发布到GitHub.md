@@ -57,7 +57,7 @@ git config --global user.email "你的邮箱@example.com"
 把它推到 GitHub：
 
 ```bat
-cd /d C:\DeepSeekHarness\workplace\fgo-capture\repo
+cd /d C:\DeepSeekHarness\workplace\L02_FGO\Capture\repo
 git init
 git add .
 git status                  :: 确认列表里没有 out/ conf/ *.exe
@@ -120,7 +120,7 @@ https://github.com/<用户名>/fgocapture/releases/latest
 ## 6. 上传前自检清单
 
 ```bat
-cd /d C:\DeepSeekHarness\workplace\fgo-capture\repo
+cd /d C:\DeepSeekHarness\workplace\L02_FGO\Capture\repo
 git status --short
 ```
 

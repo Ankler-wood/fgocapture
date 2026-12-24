@@ -1,16 +1,16 @@
 @echo off
-chcp 65001 >nul
+rem encoding: GBK-936 + CRLF. Do not re-save as UTF-8 or LF.
 setlocal
 cd /d "%~dp0"
 echo ============================================
-echo  FGO æŠ“åŒ…è„šæœ¬ - å®‰è£…ä¾èµ–
+echo  FGO ×¥°ü½Å±¾ - °²×°ÒÀÀµ
 echo ============================================
 echo.
 
 where python >nul 2>nul
 if errorlevel 1 (
-  echo [!] æ²¡æ‰¾åˆ° pythonï¼Œè¯·å…ˆå®‰è£… Python 3.9+ å¹¶å‹¾é€‰ Add to PATH
-  echo     ä¸‹è½½ï¼šhttps://www.python.org/downloads/windows/
+  echo [!] Ã»ÕÒµ½ python£¬ÇëÏÈ°²×° Python 3.9+ ²¢¹´Ñ¡ Add to PATH
+  echo     ÏÂÔØ£ºhttps://www.python.org/downloads/windows/
   pause
   exit /b 1
 )
@@ -18,39 +18,39 @@ if errorlevel 1 (
 for /f "tokens=2" %%v in ('python --version 2^>^&1') do echo [i] Python %%v
 
 if not exist ".venv\Scripts\python.exe" (
-  echo [i] åˆ›å»ºè™šæ‹Ÿç¯å¢ƒ .venv ...
+  echo [i] ´´½¨ĞéÄâ»·¾³ .venv ...
   python -m venv .venv
 )
 
 if not exist ".venv\Scripts\python.exe" (
-  echo [!] è™šæ‹Ÿç¯å¢ƒåˆ›å»ºå¤±è´¥
+  echo [!] ĞéÄâ»·¾³´´½¨Ê§°Ü
   pause
   exit /b 1
 )
 
-echo [i] å®‰è£… mitmproxyï¼ˆç¬¬ä¸€æ¬¡è¦ä¸‹è½½å‡ å MBï¼Œè¯·è€å¿ƒç­‰ï¼‰...
+echo [i] °²×° mitmproxy£¨µÚÒ»´ÎÒªÏÂÔØ¼¸Ê® MB£¬ÇëÄÍĞÄµÈ£©...
 .venv\Scripts\python.exe -m pip install --upgrade pip
 .venv\Scripts\python.exe -m pip install mitmproxy
 
 if not exist ".venv\Scripts\mitmdump.exe" (
   echo.
-  echo [i] ä¸Šé¢è¿™ç§æ–¹å¼å¤±è´¥çš„è¯ï¼Œæ”¹ç”¨ --python æ–¹å¼å†è¯•ä¸€æ¬¡...
+  echo [i] ÉÏÃæÕâÖÖ·½Ê½Ê§°ÜµÄ»°£¬¸ÄÓÃ --python ·½Ê½ÔÙÊÔÒ»´Î...
   python -m pip --python .venv\Scripts\python.exe install mitmproxy
 )
 
 if not exist ".venv\Scripts\mitmdump.exe" (
   echo.
-  echo [!] ä¾èµ–å®‰è£…å¤±è´¥ã€‚å¸¸è§åŸå› ï¼š
-  echo     1. ç½‘ç»œé—®é¢˜ï¼š pip install mitmproxy -i https://pypi.tuna.tsinghua.edu.cn/simple
-  echo     2. Python ç‰ˆæœ¬å¤ªæ–°/å¤ªæ—§ï¼šå»ºè®® 3.10 - 3.13
-  echo     3. æ²¡æœ‰è™šæ‹Ÿç¯å¢ƒæƒé™ï¼šç”¨ã€Œç®¡ç†å‘˜èº«ä»½è¿è¡Œã€å†è¯•
+  echo [!] ÒÀÀµ°²×°Ê§°Ü¡£³£¼ûÔ­Òò£º
+  echo     1. ÍøÂçÎÊÌâ£º pip install mitmproxy -i https://pypi.tuna.tsinghua.edu.cn/simple
+  echo     2. Python °æ±¾Ì«ĞÂ/Ì«¾É£º½¨Òé 3.10 - 3.13
+  echo     3. Ã»ÓĞĞéÄâ»·¾³È¨ÏŞ£ºÓÃ¡¸¹ÜÀíÔ±Éí·İÔËĞĞ¡¹ÔÙÊÔ
   pause
   exit /b 1
 )
 
 echo.
-echo [i] ç‰ˆæœ¬ï¼š
+echo [i] °æ±¾£º
 .venv\Scripts\mitmdump.exe --version
 echo.
-echo [OK] å®‰è£…å®Œæˆï¼ŒåŒå‡» run.bat å¼€å§‹æŠ“åŒ…ã€‚
+echo [OK] °²×°Íê³É£¬Ë«»÷ run.bat ¿ªÊ¼×¥°ü¡£
 pause

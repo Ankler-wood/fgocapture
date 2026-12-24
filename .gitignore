@@ -1,13 +1,14 @@
-# 绝对不能上传：抓包结果（含账号数据）与根证书私钥
+# ---- 绝对不能上传的东西 ----
+# 抓包结果：里面有你自己账号的 toplogin / authkey
 out/
+# 根证书私钥：conf/mitmproxy-ca.pem 泄了等于任何人能伪造证书给你
 conf/
-
 # Python 环境
 .venv/
 __pycache__/
 *.pyc
 
-# 构建产物（从源码重新生成）
+# ---- 构建产物（这些从源码重新生成，不必进仓库）----
 dist/
 build/
 dist2/
@@ -24,10 +25,14 @@ FGOCapture.signature.txt
 FGOCapture.cer
 使用说明.txt
 
-# 临时/系统
+# ---- 临时/系统 ----
 tmp/
 .tmp/
 tmp2/
 *.log
 Thumbs.db
 .DS_Store
+
+# ---- 本地发布包 / GitHub 发布源镜像（可由 build_exe.bat / make_repo.ps1 重新生成）----
+FGOCapture-v*.zip
+repo/

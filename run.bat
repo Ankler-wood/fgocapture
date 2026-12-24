@@ -1,15 +1,15 @@
 @echo off
-chcp 65001 >nul
+rem encoding: GBK-936 + CRLF. Do not re-save as UTF-8 or LF.
 setlocal
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (
-  echo [!] è¿˜æ²¡è£…ä¾èµ–ï¼Œå…ˆåŒå‡» setup_env.bat
+  echo [!] »¹Ã»×°ÒÀÀµ£¬ÏÈË«»÷ setup_env.bat
   pause
   exit /b 1
 )
 
 .venv\Scripts\python.exe capture.py %*
 echo.
-echo [i] çª—å£ä¿ç•™ï¼Œæ–¹ä¾¿çœ‹æŠ¥é”™ã€‚æŒ‰ä»»æ„é”®å…³é—­ã€‚
+echo [i] ´°¿Ú±£Áô£¬·½±ã¿´±¨´í¡£°´ÈÎÒâ¼ü¹Ø±Õ¡£
 pause >nul

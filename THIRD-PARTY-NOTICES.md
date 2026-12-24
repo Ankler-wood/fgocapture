@@ -25,6 +25,7 @@
 | pyOpenSSL · sortedcontainers | Apache-2.0 | |
 | bcrypt · argon2-cffi | Apache-2.0 / MIT | mitmproxy 的密码保护功能 |
 | kaitaistruct · ruamel.yaml · service-identity · attrs · cffi · pycparser · pyasn1 · pyperclip · typing_extensions | MIT / BSD / PSF-2.0 | 其他依赖 |
+| [Android Debug Bridge (adb)](https://developer.android.com/tools/releases/platform-tools) 及 AdbWinApi.dll / AdbWinUsbApi.dll | Apache-2.0 | 随包内置的 adb 可执行文件（Android SDK Platform-Tools 36.0.0-13206524），用于连接模拟器；本项目未修改其源码 |
 
 ## 打包工具（不会进入 exe 的运行时，但其引导程序在 exe 里）
 

@@ -85,16 +85,34 @@ ADB_CANDIDATES = [
     r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe",
     r"%ANDROID_HOME%\platform-tools\adb.exe",
     r"%ANDROID_SDK_ROOT%\platform-tools\adb.exe",
+    # MuMu 12 新安装器（含空格路径）与旧版目录
+    r"%ProgramFiles%\Netease\MuMu Player 12\shell\adb.exe",
+    r"%ProgramFiles%\Netease\MuMu Player 12\nx_main\adb.exe",
+    r"%ProgramFiles(x86)%\Netease\MuMu Player 12\shell\adb.exe",
+    r"%ProgramFiles%\Netease\MuMuPlayer-12.0\shell\adb.exe",
+    r"%ProgramFiles%\Netease\MuMuPlayerGlobal-12.0\shell\adb.exe",
+    r"%ProgramFiles(x86)%\Netease\MuMuPlayer-12.0\shell\adb.exe",
+    r"%LOCALAPPDATA%\Netease\MuMuPlayer-12.0\shell\adb.exe",
+    r"D:\Program Files\Netease\MuMu Player 12\shell\adb.exe",
+    r"D:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
     r"C:\leidian\LDPlayer9\adb.exe",
     r"D:\leidian\LDPlayer9\adb.exe",
     r"D:\LDPlayer\LDPlayer9\adb.exe",
     r"C:\LDPlayer\LDPlayer9\adb.exe",
-    r"C:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
-    r"C:\Program Files\Netease\MuMuPlayerGlobal-12.0\shell\adb.exe",
-    r"D:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
+    r"C:\leidian\LDPlayer14\adb.exe",
+    r"D:\leidian\LDPlayer14\adb.exe",
+    r"C:\Program Files\LDPlayer\LDPlayer9\adb.exe",
+    r"D:\Program Files\LDPlayer\LDPlayer9\adb.exe",
     r"C:\Program Files\Nox\bin\adb.exe",
     r"C:\Program Files (x86)\Nox\bin\adb.exe",
     r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe",
+    r"C:\Program Files\BlueStacks\HD-Adb.exe",
+    r"C:\Program Files (x86)\BlueStacks\HD-Adb.exe",
+    r"C:\Program Files\Microvirt\MEmu\adb.exe",
+    r"C:\Program Files (x86)\Microvirt\MEmu\adb.exe",
+    r"C:\Program Files\Tencent\GameLoop\adb.exe",
+    r"C:\Program Files (x86)\Tencent\GameLoop\adb.exe",
+    r"%LOCALAPPDATA%\Programs\GameLoop\adb.exe",
 ]
 LDPLAYER_DIRS = [r"C:\leidian\LDPlayer9", r"D:\leidian\LDPlayer9",
                  r"D:\LDPlayer\LDPlayer9", r"C:\LDPlayer\LDPlayer9"]
@@ -188,22 +206,273 @@ def display_for(key: str) -> str:
     return KNOWN_DISPLAY.get(key, key)
 
 
+ADB_NAMES = ("adb.exe", "HD-Adb.exe")
+EMULATOR_DIR_HINTS = ("ldplayer", "leidian", "mumu", "nemu", "nox", "bluestacks",
+                      "memu", "microvirt", "netease", "gameloop", "txgameassistant",
+                      "雷电", "夜神", "逍遥", "腾讯手游助手")
+EMULATOR_PROC_PAT = (
+    "dnplayer|dnmultiplayer|ldplayer|MuMuPlayer|MuMuPlayerGlobal|MuMuNx|"
+    "MuMuRemote|MuMuVMM|NemuPlayer|Nox|NOX|HD-Player|BlueStacks|HD-Adb|"
+    "MEmu|MEmuConsole|GameLoop|AndroidEmulator|txgameassistant"
+)
+PS_UTF8 = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+
+
+def _adb_in(dirs) -> Optional[str]:
+    """在若干候选目录里找 adb.exe（含常见子目录）。"""
+    seen = set()
+    adb_names_lower = {n.lower() for n in ADB_NAMES}
+    for raw in dirs:
+        try:
+            base = Path(os.path.expandvars(str(raw)))
+        except Exception:
+            continue
+        if base.is_file():
+            if base.name.lower() in adb_names_lower:
+                return str(base)
+            continue
+        if base.suffix.lower() in (".exe", ".dll"):
+            continue
+        for sub in ("", "shell", "bin", "nx_main", "nx_device\\12.0\\shell",
+                    "platform-tools", "sdk\\platform-tools", "tools", "adb"):
+            d = (base / sub) if sub else base
+            key = str(d).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            for name in ADB_NAMES:
+                p = d / name
+                try:
+                    if p.is_file():
+                        return str(p)
+                except OSError:
+                    continue
+    return None
+
+
+def _adb_from_processes() -> Optional[str]:
+    """从正在运行的模拟器进程路径推断 adb.exe（对自定义安装目录最有效）。"""
+    paths = []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        snap = k.CreateToolhelp32Snapshot(0x2, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return None
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if re.search(EMULATOR_PROC_PAT, pe.szExeFile, re.I):
+                    h = k.OpenProcess(0x1000, False, pe.th32ProcessID)
+                    if h:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            n = wintypes.DWORD(len(buf))
+                            if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+                                paths.append(buf.value)
+                        finally:
+                            k.CloseHandle(h)
+                ok = k.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k.CloseHandle(snap)
+    except Exception:
+        paths = []
+    dirs = []
+    for p in paths:
+        if not p.lower().endswith(".exe"):
+            continue
+        base = Path(p).parent
+        # MuMuNxDevice 在 nx_device\12.0\shell\ 下，adb 在安装根 shell\，向上找几层
+        up = base
+        for _ in range(5):
+            dirs += [up, up / "shell", up / "bin", up / "nx_main",
+                     up / "nx_device" / "12.0" / "shell"]
+            if up.parent == up:
+                break
+            up = up.parent
+    return _adb_in(dirs)
+
+
+def _adb_from_registry() -> Optional[str]:
+    """读卸载表里的安装位置（雷电的 InstallLocation 常为空，但 MuMu/Nox 有效）。"""
+    ps = (
+        PS_UTF8 +
+        "$keys='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
+        "'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',"
+        "'HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*';"
+        "Get-ItemProperty $keys -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.DisplayName -match 'MuMu|LDPlayer|雷电|leidian|Nox|夜神|BlueStacks|MEmu|逍遥|Microvirt|GameLoop|腾讯手游助手|应用宝模拟器' } | "
+        "ForEach-Object { $_.InstallLocation; $_.DisplayIcon; $_.UninstallString }"
+    )
+    out = run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-Command", ps], timeout=20)
+    dirs = []
+    for line in (out.stdout or "").splitlines():
+        p = line.strip().strip('"')
+        if not p:
+            continue
+        p = re.sub(r",\d+$", "", p).strip().strip('"')
+        m = re.search(r'"([^"]+)"', p)
+        if m:
+            p = m.group(1)
+        else:
+            m2 = re.match(r"^(.+?\.(?:exe|ico|dll))(?:\s|$)", p, re.I)
+            if m2:
+                p = m2.group(1)
+        try:
+            cand = Path(os.path.expandvars(p))
+        except Exception:
+            continue
+        dirs.append(cand.parent if cand.suffix.lower() in (".exe", ".ico", ".dll") else cand)
+    return _adb_in(dirs)
+
+
+def _adb_from_shortcuts() -> Optional[str]:
+    """从桌面/开始菜单快捷方式找自定义安装目录（模拟器未运行也能兜底）。"""
+    ps = (
+        PS_UTF8 +
+        "$sh=New-Object -ComObject WScript.Shell;"
+        "$dirs=@([Environment]::GetFolderPath('Desktop'),"
+        "[Environment]::GetFolderPath('CommonDesktopDirectory'),"
+        "[Environment]::GetFolderPath('StartMenu'),"
+        "[Environment]::GetFolderPath('CommonStartMenu'));"
+        "Get-ChildItem -Path $dirs -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | "
+        "ForEach-Object { try { $s=$sh.CreateShortcut($_.FullName); "
+        "if (($_.Name + ' ' + $s.TargetPath) -match 'MuMu|LDPlayer|雷电|leidian|Nox|夜神|"
+        "BlueStacks|MEmu|逍遥|Microvirt|GameLoop|腾讯手游助手|应用宝模拟器') { "
+        "$s.TargetPath; $s.WorkingDirectory } } catch {} }"
+    )
+    out = run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+               "-Command", ps], timeout=20)
+    dirs = []
+    for line in (out.stdout or "").splitlines():
+        p = line.strip().strip('"')
+        if not p:
+            continue
+        try:
+            cand = Path(os.path.expandvars(p))
+        except Exception:
+            continue
+        base = cand.parent if cand.suffix.lower() in (".exe", ".lnk", ".ico") else cand
+        up = base
+        for _ in range(3):
+            dirs += [up, up / "shell", up / "bin", up / "nx_main"]
+            if up.parent == up:
+                break
+            up = up.parent
+    return _adb_in(dirs)
+
+
+def _adb_from_drive_sweep() -> Optional[str]:
+    """兜底：在各盘符下按目录名关键字找（只扫 2 层，跳过系统目录硬骨头）。"""
+    skip = {"windows", "$recycle.bin", "system volume information", "node_modules", ".git",
+            "appdata", "programdata", "users"}
+    candidates = []
+    budget = 6000
+    for letter in "CDEFGH":
+        root = Path(letter + ":\\")
+        try:
+            if not root.exists():
+                continue
+            level1 = [d for d in root.iterdir() if d.is_dir()]
+        except (OSError, PermissionError):
+            continue
+        for d1 in level1:
+            name1 = d1.name.lower()
+            if name1 in skip:
+                continue
+            budget -= 1
+            hit1 = any(h in name1 for h in EMULATOR_DIR_HINTS)
+            try:
+                children = [d for d in d1.iterdir() if d.is_dir()]
+            except (OSError, PermissionError):
+                children = []
+            if hit1:
+                # D:\安装程序\雷电模拟器9 这种：父目录不像，子目录像
+                candidates.append(d1)
+                candidates.extend(children)
+            for d2 in children:
+                budget -= 1
+                if budget < 0:
+                    break
+                if any(h in d2.name.lower() for h in EMULATOR_DIR_HINTS):
+                    candidates.append(d2)
+                    try:
+                        candidates.extend([d for d in d2.iterdir() if d.is_dir()])
+                    except (OSError, PermissionError):
+                        pass
+            if budget < 0:
+                break
+    return _adb_in(candidates[:80])
+
+
 def find_adb(explicit: Optional[str] = None) -> Optional[str]:
+    """按可靠性从高到低找 adb：参数 → 用户目录 → 内置 → PATH → 默认位置 → 进程/注册表/快捷方式 → 扫盘。"""
     if explicit:
-        return explicit if Path(explicit).exists() else None
+        p = Path(os.path.expandvars(explicit))
+        return str(p) if p.is_file() else None
+    exe_dir = Path(sys.executable).resolve().parent
+    # 1) 用户把 adb.exe 放在外层 FGOCapture.exe 旁边，可覆盖内置版本
+    local = _adb_in([HERE, HERE / "platform-tools", HERE / "adb",
+                     exe_dir, exe_dir / "adb"])
+    if local:
+        return local
+    # 2) 随发布包内置的 adb（解包在 AppData\Local\FGOCapture\app-... 也不受影响）
+    bundled = _adb_in([RES_DIR, RES_DIR / "adb", RES_DIR / "vendor" / "adb",
+                       exe_dir, exe_dir / "adb"])
+    if bundled:
+        return bundled
+    # 3) 环境变量 / PATH
+    for env in ("ADB", "ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(env)
+        if val:
+            found = _adb_in([Path(val), Path(val) / "platform-tools"])
+            if found:
+                return found
     which = shutil.which("adb")
     if which:
         return which
-    for raw in ADB_CANDIDATES:
-        path = Path(os.path.expandvars(raw))
-        if path.is_file():
-            return str(path)
-    for base in LDPLAYER_DIRS:
-        for name in ("adb.exe",):
-            path = Path(base) / name
-            if path.is_file():
-                return str(path)
-    return None
+    # 4) 已知默认安装位置
+    for raw in ADB_CANDIDATES + LDPLAYER_DIRS:
+        found = _adb_in([Path(os.path.expandvars(raw))])
+        if found:
+            return found
+    # 5) 正在运行的模拟器（对装在 D:\安装程序\xxx 这种自定义目录最有效）
+    found = _adb_from_processes()
+    if found:
+        return found
+    # 6) 注册表安装信息
+    found = _adb_from_registry()
+    if found:
+        return found
+    # 7) 桌面/开始菜单快捷方式
+    found = _adb_from_shortcuts()
+    if found:
+        return found
+    # 8) 扫盘兜底
+    return _adb_from_drive_sweep()
 
 
 # ----------------------------------------------------------------- 设备对象
@@ -325,7 +594,16 @@ class Capture:
     def _adb(self) -> Adb:
         path = find_adb(self.args.adb)
         if not path:
-            print("[!] 没找到 adb。请用 --adb 指定，或先开一次模拟器。")
+            print("[!] 没找到 adb.exe（模拟器自带的那个命令行工具）。三种解法，任选其一：")
+            print("    1) 最简单：打开模拟器安装目录，把 adb.exe 复制到本程序旁边，再运行；")
+            print("       （雷电一般在安装目录根下；MuMu 在 shell\\；夜神在 bin\\）")
+            print("    2) 指定路径：FGOCapture.exe --adb \"D:\\...\\adb.exe\"；")
+            print("    3) 先把模拟器启动起来再运行本程序（会从运行中的模拟器推断路径）。")
+            import socket as _s
+            with _s.socket() as _sock:
+                if _sock.connect_ex(("127.0.0.1", 5037)) == 0:
+                    print("    提示：检测到 adb 服务已在 5037 端口运行，说明 adb.exe 确实装了，")
+                    print("          只是没找到位置——用上面第 2 条指定一下最稳。")
             sys.exit(2)
         return Adb(path)
 
@@ -690,13 +968,37 @@ class Capture:
         (CONFDIR / "config.yaml").write_text(
             json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # ------------------------------------------------------------- 收尾
-    def export_chaldea(self) -> List[tuple]:
-        """把各服最新的 topLogin 导入文件汇总到一个「导入文件」目录，方便手动导入。"""
+    # ------------------------------------------------------------- 导出
+    def _label_for(self, device: Device) -> str:
+        region = ""
+        try:
+            status = json.loads((device.outdir / "status.json").read_text(encoding="utf-8"))
+            region = (status.get("region") or "").strip()
+        except Exception:
+            pass
+        if not region:
+            return device.display
+        suffix = region.replace("简中服-", "")
+        # 已经能对上的就不重复（华为渠道服 + 渠道服 -> 华为渠道服）
+        if suffix and suffix in device.display:
+            return device.display
+        return "%s_%s" % (device.display, suffix) if suffix else device.display
+
+    def export_ready(self) -> List[tuple]:
+        """抓到哪个服就立刻把它复制进「导入文件/」。
+
+        不等到退出才汇总 —— 这样即使只抓完一个、或者直接关窗口/进程被杀，
+        已经抓到的文件也不会丢。
+        """
         exports = self.run_dir / "导入文件"
-        found: List[tuple] = []
+        newly: List[tuple] = []
         for device in self.devices:
-            folder = device.outdir / "chaldea"
+            if device.serial in self.exported:
+                continue
+            outdir = getattr(device, "outdir", None)
+            if not outdir or not outdir.exists():
+                continue
+            folder = outdir / "chaldea"
             if not folder.exists():
                 continue
             files = [p for p in folder.glob("toplogin_*.json")
@@ -705,28 +1007,50 @@ class Capture:
                 continue
             # 取最大的那份：账号数据越全文件越大，避免拿到增量/半截响应
             newest = max(files, key=lambda p: p.stat().st_size)
-            region = ""
-            try:
-                status = json.loads((device.outdir / "status.json").read_text(encoding="utf-8"))
-                region = (status.get("region") or "").strip()
-            except Exception:
-                pass
+            label = self._label_for(device)
             exports.mkdir(parents=True, exist_ok=True)
-            # 文件名里带上区服，导入 Chaldea 时不会选错（简中服 iOS 区/安卓区/渠道服）
-            label = device.display if not region or region in device.display else "%s_%s" % (
-                device.display, region.replace("简中服-", ""))
             dest = exports / ("%s_toplogin.json" % label)
-            shutil.copyfile(newest, dest)
+            try:
+                shutil.copyfile(newest, dest)
+            except Exception:
+                continue
             self.exported.add(device.serial)
-            found.append((label, dest))
-        if found:
-            lines = ["Chaldea 导入文件（原样导入，勿改内容）", ""]
-            for display, dest in found:
-                lines.append("%s -> %s" % (display, dest.name))
-            lines += ["", "Chaldea → 工具箱/导入数据 → 选择对应区服 → 选上面的文件。",
-                      "文件名里带「安卓区 / iOS区 / 渠道服」的，就选对应那个区服。", ""]
+            newly.append((label, dest, newest.stat().st_size))
+        if newly:
+            self._write_exports_readme()
+        return newly
+
+    def _exported_entries(self) -> List[tuple]:
+        exports = self.run_dir / "导入文件"
+        entries: List[tuple] = []
+        for device in self.devices:
+            if device.serial not in self.exported:
+                continue
+            dest = exports / ("%s_toplogin.json" % self._label_for(device))
+            if dest.exists():
+                entries.append((self._label_for(device), dest))
+        return entries
+
+    def _write_exports_readme(self) -> None:
+        exports = self.run_dir / "导入文件"
+        entries = self._exported_entries()
+        if not entries:
+            return
+        lines = ["Chaldea 导入文件（原样导入，勿改内容）", ""]
+        for label, dest in entries:
+            lines.append("%s -> %s（%.1f MB）" % (label, dest.name, dest.stat().st_size / 1024 / 1024))
+        lines += ["", "Chaldea → 工具箱/导入数据 → 选择对应区服 → 选上面的文件。",
+                  "文件名里带「简中服-安卓区 / iOS区 / 渠道服」的，就选对应那个区服。", ""]
+        try:
             (exports / "README.txt").write_text("\n".join(lines), encoding="utf-8")
-        return found
+        except Exception:
+            pass
+
+    def export_chaldea(self) -> List[tuple]:
+        """收尾时再扫一遍（幂等），返回所有已导出的文件。"""
+        self.export_ready()
+        self._write_exports_readme()
+        return self._exported_entries()
 
     def write_run_readme(self) -> None:
         run_dir = getattr(self, "run_dir", None)
@@ -742,13 +1066,18 @@ class Capture:
             lines.append("  %-12s <- %s  %s" % (device.display or "未识别", device.serial, device.pkg or "-"))
         lines += [
             "",
-            "每个目录里：",
-            "  chaldea/   toplogin_*.json —— 直接导入 Chaldea 的文件（本目录「导入文件/」有汇总）",
-            "  game/      FGO 业务接口（登录/抽卡/编队……）",
-            "  flows/     其他请求（含 SDK、推送等）",
-            "  index.csv  索引",
-            "  auth.json  authkey/uid 等（勿外传）",
-            "  summary.md 本次汇总",
+            "这次抓到的服：",
+        ]
+        entries = self._exported_entries()
+        if entries:
+            for label, dest in entries:
+                lines.append("  %-22s -> 导入文件\\%s" % (label, dest.name))
+        else:
+            lines.append("  （一个都没抓到，看下方目录里的 errors.log / index.csv）")
+        lines += [
+            "",
+            "抓成功的服，明细目录（game/ flows/ index.csv 等）会在退出时删掉，只留「导入文件/」；",
+            "没抓成功的服整份保留，方便重试排查。想全部保留就加 --keep-all。",
             "",
         ]
         (run_dir / "README.txt").write_text("\n".join(lines), encoding="utf-8")
@@ -858,7 +1187,7 @@ class Capture:
         print("""
 ==================== 开始抓包 ====================
 现在去三个模拟器里打开 FGO，**进到出现地球仪 / 公告页**（登录完成即可）。
-· 登录响应会立刻存成 Chaldea 的导入文件（窗口里看到「★导入文件已生成」就成了）
+· 每抓到一个服，会立刻复制进「导入文件/」，中途关窗口也不会丢
 · 三个服都拿到后会自动停止；也可以随时按 Ctrl+C
 · 输出目录：%s
 =================================================""" % self.run_dir)
@@ -872,6 +1201,10 @@ class Capture:
                 if deadline and now > deadline:
                     print("\n[i] 到达 --duration 时间，停止抓包")
                     break
+                # 抓到就落盘：任何一个服先完成，文件先出现在 导入文件/ 里
+                for label, dest, size in self.export_ready():
+                    print("\n[★] %s 已导出：%s（%.1f MB）—— 现在关窗口也不会丢"
+                          % (label, dest.name, size / 1024 / 1024))
                 if auto_stop and now - last >= 3 and self.all_exported():
                     print("\n[i] 三个服的导入文件都拿到了，自动停止")
                     break
@@ -903,6 +1236,73 @@ class Capture:
             print("[i] %s 代理/证书已清理" % device.serial)
         return 0
 
+
+# ----------------------------------------------------------------- 日志
+class _Tee:
+    """把输出同时写到控制台和日志文件（异常退出时才有东西可查）。"""
+
+    def __init__(self, stream, handle):
+        self._stream = stream
+        self._handle = handle
+
+    def write(self, text):
+        try:
+            self._stream.write(text)
+        except Exception:
+            pass
+        try:
+            self._handle.write(text)
+            self._handle.flush()
+        except Exception:
+            pass
+        return len(text) if text else 0
+
+    def flush(self):
+        for obj in (self._stream, self._handle):
+            try:
+                obj.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
+def _log_dir() -> Path:
+    for candidate in (HERE / "logs", Path(os.environ.get("LOCALAPPDATA", "")) / "FGOCapture" / "logs"):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".writable"
+            probe.write_text("x", encoding="utf-8")
+            probe.unlink()
+            return candidate
+        except Exception:
+            continue
+    return HERE
+
+
+def start_logging() -> None:
+    """把 stdout/stderr 复制到 logs\run-<时间>.log，崩溃后能查原因。"""
+    try:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = _log_dir() / ("run-%s.log" % stamp)
+        handle = path.open("w", encoding="utf-8")
+        sys.stdout = _Tee(sys.stdout, handle)
+        sys.stderr = _Tee(sys.stderr, handle)
+        print("[i] 日志：%s" % path)
+        print("[i] 模式：%s / argv：%s" % ("exe" if FROZEN else "源码", sys.argv))
+    except Exception:
+        pass
+
+
+def install_excepthook() -> None:
+    import traceback
+
+    def hook(exc_type, exc, tb):
+        traceback.print_exception(exc_type, exc, tb)
+        print("\n[!] 程序异常退出。日志在 exe 旁边的 logs\\ 目录，把它发给作者即可定位。")
+
+    sys.excepthook = hook
 
 def _prepare_console() -> None:
     """让中文在任何代码页下都能正常显示（exe 双击运行时尤其重要）。"""
@@ -938,6 +1338,9 @@ def _mitmdump_role(args: List[str]) -> int:
 def main() -> int:
     _prepare_console()
     argv = sys.argv[1:]
+    if argv[:1] != ["--mitmdump"]:   # 抓包引擎子进程不写日志，避免三份
+        install_excepthook()
+        start_logging()
     if argv[:1] == ["--mitmdump"]:
         return _mitmdump_role(argv[1:])
     if argv[:1] == ["--make-import"]:

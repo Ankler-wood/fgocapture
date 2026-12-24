@@ -6,6 +6,7 @@
 产物：dist\\FGOCapture.exe（单文件，双击即用）
 """
 from PyInstaller.utils.hooks import collect_all, collect_submodules
+from pathlib import Path as _Path
 
 datas, binaries, hiddenimports = [], [], []
 
@@ -57,6 +58,15 @@ hiddenimports += ["make_import", "fgo_addon"]
 
 # 抓包插件本身要以真实文件形式给 mitmproxy 的 -s 参数
 datas += [("fgo_addon.py", ".")]
+
+# 随包内置 adb 及 Windows DLL，启动时由 capture.py 的 find_adb 直接从 _MEIPASS/adb 使用；
+# 这样程序即使解包在 AppData\Local\FGOCapture\app-... 且朋友电脑没有全局 adb/模拟器未启动，
+# 也能正常抓包，不再依赖模拟器安装路径。
+_adb_vendor = _Path.cwd() / "tools" / "vendor" / "adb"
+for _name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
+    _f = _adb_vendor / _name
+    if _f.is_file():
+        datas += [(str(_f), "adb")]
 
 a = Analysis(
     ["capture.py"],
