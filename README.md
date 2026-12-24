@@ -1,8 +1,8 @@
 # FGO 三服模拟器抓包 → Chaldea 导入文件
 
-## v1.0.6 修复（2026-12-24）：随包内置 adb，修复朋友机找不到 adb
+## v1.0.6 修复（2026-12-24）：随包内置 adb，修复无全局 adb 环境下找不到 adb 的问题
 
-- **根因**：v1.0.4/v1.0.5 发布包没有随包带 adb。朋友运行时由启动器解包到 `%LOCALAPPDATA%\FGOCapture\app-...\FGOCapture.exe`，而程序只按模拟器安装位置/运行进程/注册表/扫盘找 adb；当本机没有全局 adb，且 MuMu 新安装路径为 `...\Netease\MuMu Player 12\shell\adb.exe`（带空格）或使用 `MuMuNx*` 新进程名时，原有路径与进程正则都漏掉，最终直接报「没找到 adb」。
+- **根因**：v1.0.4/v1.0.5 发布包没有随包带 adb。在新环境或无全局 adb 的电脑上运行时，程序由启动器解包到 `%LOCALAPPDATA%\FGOCapture\app-...\FGOCapture.exe`，而程序只按模拟器安装位置/运行进程/注册表/扫盘找 adb；当本机没有全局 adb，且 MuMu 新安装路径为 `...\Netease\MuMu Player 12\shell\adb.exe`（带空格）或使用 `MuMuNx*` 新进程名时，原有路径与进程正则都漏掉，最终直接报「没找到 adb」。
 - **修复**：把 Android Platform-Tools 的 `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`（`tools\vendor\adb\`，adb 36.0.0）打进载荷，`find_adb` 在用户外层目录没有自定义 adb 时优先使用载荷内置 adb；同时补全 MuMu Player 12 空格路径、BlueStacks/MEmu/GameLoop 等默认位置、注册表 DisplayIcon/UninstallString、桌面/开始菜单快捷方式；启动器解包目录改为 `app-<载荷长度>-<哈希前8位>`，避免同长度旧载荷复用旧目录。
 - **新包**：本地已构建 `FGOCapture-v1.0.6.zip`（见下方校验值；已发布至 GitHub Releases 与百度网盘）。
 
