@@ -4,7 +4,7 @@
 
 - **根因**：v1.0.4/v1.0.5 发布包没有随包带 adb。朋友运行时由启动器解包到 `%LOCALAPPDATA%\FGOCapture\app-...\FGOCapture.exe`，而程序只按模拟器安装位置/运行进程/注册表/扫盘找 adb；当本机没有全局 adb，且 MuMu 新安装路径为 `...\Netease\MuMu Player 12\shell\adb.exe`（带空格）或使用 `MuMuNx*` 新进程名时，原有路径与进程正则都漏掉，最终直接报「没找到 adb」。
 - **修复**：把 Android Platform-Tools 的 `adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`（`tools\vendor\adb\`，adb 36.0.0）打进载荷，`find_adb` 在用户外层目录没有自定义 adb 时优先使用载荷内置 adb；同时补全 MuMu Player 12 空格路径、BlueStacks/MEmu/GameLoop 等默认位置、注册表 DisplayIcon/UninstallString、桌面/开始菜单快捷方式；启动器解包目录改为 `app-<载荷长度>-<哈希前8位>`，避免同长度旧载荷复用旧目录。
-- **新包**：本地已构建 `FGOCapture-v1.0.6.zip`（见下方校验值；已发布至 GitHub Releases；百度网盘暂未同步）。
+- **新包**：本地已构建 `FGOCapture-v1.0.6.zip`（见下方校验值；已发布至 GitHub Releases 与百度网盘）。
 
 ## 下载（普通用户）
 
@@ -17,11 +17,11 @@ GitHub 在大陆访问慢，可以把同样的文件放一份到网盘，链接�
 
 | 网盘 | 链接 | 提取码 | 文件 |
 |---|---|---|---|
-| 百度网盘 | [pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q](https://pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q?pwd=5y98) | `5y98` | 旧版分享记录（`FGOCapture-v1.0.5.zip`，内含 exe + readme.txt）；v1.0.6 已发布至 GitHub Releases，网盘暂未同步，上传时请用新文件名 |
+| 百度网盘 | [pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q](https://pan.baidu.com/s/1rEIz_a3GhG-50Ohspkxu2Q?pwd=5y98) | `5y98` | 分享名「fgo一键抓包」：`FGOCapture-v1.0.6.zip`（内含 exe + readme.txt；旧版 `FGOCapture-v1.0.5.zip` 保留） |
 
 网盘传的是 **zip**（避免平台对 .exe 的拦截）。解压后先核对：
 
-- 本地新包 `FGOCapture-v1.0.6.zip`（2026-12-24 构建）SHA-256：`96c99c4d68ab778b7a7e264cb9ddd35fbac1696794966073e627699ab2f48f4b`
+- `FGOCapture-v1.0.6.zip`SHA-256：`96c99c4d68ab778b7a7e264cb9ddd35fbac1696794966073e627699ab2f48f4b`
 - 里面 `FGOCapture.exe` 的 SHA-256：`5fa978b1dab79756eaf606baa3c809cbd3d776ab580be1193e37d43b038742e2`
 - 签名证书指纹：`2F68AC2B254BD0B848D6F654F9129E0AD5516FE4`
 - 旧版 `FGOCapture-v1.0.5.zip` 稳定记录：zip SHA-256 `802dd2a920078224aa0c6ed435568a50b22e62fbe5ab359219ca6e2280e67418`，exe SHA-256 `38e9b939eb24202f7b4fd67e922118184c2fe47edad1d2e31c63c4949239f442`
