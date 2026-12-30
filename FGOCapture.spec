@@ -70,6 +70,13 @@ for _name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
 
 datas.append(("probe_addon.py", "."))
 datas = [(f, dest) for f, dest in datas if not {"test","tests"}.intersection(_Path(dest).parts)]
+# Build hooks are inputs to the freezer, never runtime packages. Avoid
+# collecting their import graph (including the PyInstaller build tools).
+build_only = ("mitmproxy_rs._pyinstaller", "mitmproxy.utils.pyinstaller")
+hiddenimports = [name for name in hiddenimports
+                 if not any(name == p or name.startswith(p + ".") for p in build_only)]
+datas = [(f, dest) for f, dest in datas
+         if not any(_Path(dest).as_posix().startswith(p.replace(".", "/")) for p in build_only)]
 a = Analysis(
     ["capture.py"],
     pathex=["."],
@@ -78,7 +85,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["matplotlib", "numpy", "pandas", "PIL", "pytest", "IPython"],
+    excludes=[*build_only, "PyInstaller", "matplotlib", "numpy", "pandas", "PIL", "pytest", "IPython"],
     noarchive=False,
 )
 import sys

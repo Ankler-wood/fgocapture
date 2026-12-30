@@ -57,8 +57,8 @@ def tutorial(thumb, stamp, digest):
     text = (TOOLS/"tutorial.template.txt").read_text("utf-8-sig")
     return (text.replace("{{VERSION}}",VERSION).replace("{{BUILD}}",stamp)
             .replace("{{THUMB}}",thumb or "未签名").replace("{{SHA256}}",digest)
-            + "\n\n"+(ROOT/"LICENSE").read_text("utf-8-sig")
-            + "\n\n"+(ROOT/"THIRD-PARTY-NOTICES.md").read_text("utf-8-sig"))
+            + "\n\n附录一  项目 MIT 许可原文\n\n"+(ROOT/"LICENSE").read_text("utf-8-sig")
+            + "\n\n附录二  第三方组件声明\n\n"+(ROOT/"THIRD-PARTY-NOTICES.md").read_text("utf-8-sig"))
 
 def launcher(thumb, stamp):
     info = (TOOLS/"BuildInfo.template.cs").read_text("utf-8-sig")
@@ -79,6 +79,12 @@ def package(thumb,stamp):
         raise RuntimeError("Wrong version, payload or signing certificate")
     digest = sha(EXE)
     readme = tutorial(thumb,stamp,digest)
+    for heading, filename in (("附录三  运行时和构建组件许可", "runtime.txt"),
+                              ("附录四  Android Platform-Tools 36.0.0 原始通知", "platform-tools-36.0.0.txt")):
+        notice = (TOOLS/"notices"/filename).read_text("utf-8-sig")
+        if not notice.strip():
+            raise RuntimeError("Empty notice: " + filename)
+        readme += "\n\n" + heading + "\n\n" + notice
     (ROOT/"FGOCapture.exe.sha256").write_text(digest+"  FGOCapture.exe\n",encoding="ascii")
     with zipfile.ZipFile(ZIP,"x",zipfile.ZIP_DEFLATED) as z:
         z.write(EXE,EXE.name)

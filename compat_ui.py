@@ -34,7 +34,7 @@ def console(scan):
         print("\n设备兼容性检测    未修改代理、映射或证书")
         for n,row in enumerate(rows,1):
             d=row.device
-            print(f"[{n}] {d.instance} {d.serial}  Android {d.android or '?'} / SDK {d.sdk or '?'}  {d.display}")
+            print(f"[{n}] {d.instance} {d.serial}  Android {d.android or '?'} / SDK {d.sdk or '?'}  {d.client}")
             print(row.status, row.reason, row.next_step)
         try:
             cmd=input("R 重新检测，输入可用实例序号选择，回车退出 > ").strip()
@@ -71,7 +71,7 @@ def defaults(rows,declined,preferred):
     result=set()
     for i in sorted(candidates,key=priority):
         d=rows[i].device
-        if all(d.key!=rows[j].device.key and d.display!=rows[j].device.display for j in result):
+        if all(d.channel_group!=rows[j].device.channel_group for j in result):
             result.add(i)
     return result
 
@@ -90,6 +90,7 @@ class Window:
         self.cleaning=False
         self.declined,self.preferred,self.games=set(),set(),{}
         self.paths={}
+        self.regions={}
         self.unsafe=False
         self.caption=""
         self.rows,self.result,self.selected=[],[],set()
@@ -320,7 +321,7 @@ class Window:
         self.heading.configure(text={"scan":"设备兼容性检测","active":"抓包进度","done":"本次结果"}[self.mode])
         self.summary.configure(text="正在检测设备…" if self.loading else f"在线实例 {total} 台    ·    {ready} 台可尝试")
         note=f"{skipped} 个共享或待核实地址未计入。" if skipped else ""
-        keys=[r.device.key for r in self.rows if r.ready]
+        keys=[r.device.channel_group for r in self.rows if r.ready]
         helptext="同一渠道默认选一台，可勾选其他实例切换。" if len(set(keys))<len(keys) else "核对实例和渠道后点击开始。"
         if self.connect:
             self.connect.configure(state="disabled" if self.loading or self.mode!="scan" else "normal")
@@ -351,7 +352,7 @@ class Window:
                                   command=lambda i=i:self.toggle(i),bd=0,highlightthickness=1)
                 cb.pack(side="left",padx=(0,p(5)))
                 self.controls[i]=(var,card)
-            label=(f"{d.instance if d.instance!='未知' else '实例'}  ·  {d.serial}     {d.display}" if d.serial else "设备连接")
+            label=(f"{d.instance if d.instance!='未知' else '实例'}  ·  {d.serial}     {self.regions.get(d.serial) or d.client}" if d.serial else "设备连接")
             title=self.label(head,label,16,TEXT,True)
             title.pack(side="left",fill="x",expand=True)
             title.bind("<Configure>",lambda e,t=title:t.configure(wraplength=max(80,e.width-4)))
@@ -361,12 +362,14 @@ class Window:
             if d.serial:
                 android=d.android if d.android not in ("","?") else "未知"
                 group=f"    ·    已归并 {len(d.aliases)} 个地址" if len(d.aliases)>1 else ""
+                if self.mode=="scan" and d.key and d.key!="unknown":
+                    group+="    ·    按客户端识别，账号区服待确认"
                 self.label(inner,f"Android {android}   /   SDK {d.sdk or '未知'}{group}",13,MUTED).pack(anchor="w",pady=(0,p(5)))
             if ready and len(d.choices)>1:
                 menu=tk.Menubutton(inner,text="切换渠道 ▾",font=self.font(13,True),fg=TEAL,bg=BG)
                 options=tk.Menu(menu,tearoff=False)
                 for choice in d.choices:
-                    options.add_command(label=choice[1]+"  "+choice[2],
+                    options.add_command(label=d.choice_name(choice),
                                         command=lambda x=choice,i=i:self.switch(i,x))
                 menu.configure(menu=options)
                 menu.pack(anchor="w")
@@ -405,7 +408,7 @@ class Window:
             self.preferred.discard(key)
         else:
             self.declined.discard(key)
-            self.selected={j for j in self.selected if self.rows[j].device.key!=d.key and self.rows[j].device.display!=d.display}
+            self.selected={j for j in self.selected if self.rows[j].device.channel_group!=d.channel_group}
             self.preferred={identity(self.rows[j].device) for j in self.selected}|{key}
             self.selected.add(i)
         self.update()
@@ -438,6 +441,7 @@ class Window:
             return
         self.mode="scan"
         self.paths.clear()
+        self.regions.clear()
         self.loading=True
         self.rows=[]
         self.selected.clear()
@@ -506,7 +510,9 @@ class Window:
         while not self.messages.empty():
             event,*args=self.messages.get_nowait()
             changed=True
-            if event=="cleanup":
+            if event=="region":
+                self.regions[args[0]]=args[1]
+            elif event=="cleanup":
                 self.caption=args[0]
                 self.cleaning=True
                 for r in self.rows:
@@ -525,6 +531,8 @@ class Window:
                 for r in self.rows:
                     if r.device.serial==key:
                         r.status,r.reason,r.next_step=status,reason,action
+                        if len(paths)>1 and paths[1]:
+                            self.regions[key]=paths[1]
                         if paths and paths[0]:
                             self.paths[key]=paths[0]
                 if event=="row" and not self.cleaning and not self.cancel.is_set():

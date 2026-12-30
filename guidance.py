@@ -1,4 +1,5 @@
 """Short, allowlisted messages shared by CLI and the desktop session."""
+from server_names import REGIONS
 import base64
 import errno
 import hashlib
@@ -20,8 +21,6 @@ ROOT="此旧系统路径需要已有的 ADB Root。请核对该实例的权限�
 OUTPUT="请在有写权限和可用空间的独立目录重试，保留原文件。"
 RESTORE="暂勿重试。核对该实例原代理、映射及联网，无法确认时请原配置维护者恢复。"
 RETRY="请等收尾结束后重新检测，再选择目标。"
-REGIONS={"简中服-iOS区","简中服-安卓区","简中服-渠道服","日服","美服","繁中服","韩服"}
-
 def adb_problem(proc):
     msg=(proc.stderr+" "+proc.stdout).lower()
     if "unauthorized" in msg or "not authorized" in msg:
@@ -82,18 +81,46 @@ def reserve(folder):
         f.write(b"ok")
         f.flush()
 
-def status(folder):
+def status(folder, filename=None):
     try:
         data=json.loads((folder/"status.json").read_text(encoding="utf8"))
         if isinstance(data,dict):
             region=data.get("region")
+            if filename and "file_regions" in data:
+                mapping=data["file_regions"]
+                region=mapping.get(filename) if isinstance(mapping,dict) else ""
             return data.get("has_chaldea") is True, region if isinstance(region,str) and region in REGIONS else ""
     except (ValueError,OSError):
         pass
     return False,""
 
-def complete(raw):
-    if len(raw)<20000:
+def _inventory(obj):
+    # Follow known login envelopes, not arbitrary strings or echoed requests.
+    # A failed response may carry stale cache entries alongside it.
+    if isinstance(obj,dict) and isinstance(obj.get("response"),list):
+        replies=[r for r in obj["response"] if isinstance(r,dict)]
+        if replies and all(r.get("fail") or r.get("error") or r.get("success") is False for r in replies):
+            return False
+    todo=[obj]
+    while todo:
+        item=todo.pop()
+        if isinstance(item,list):
+            todo.extend(item)
+        elif isinstance(item,dict):
+            if item.get("error") or item.get("fail") or item.get("success") is False:
+                continue
+            if str(item.get("resCode","00")) not in ("00","0"):
+                continue
+            for key in ("userSvt","userSvtStorage","userItem","userServantList"):
+                entries=item.get(key)
+                if isinstance(entries,(dict,list)) and entries:
+                    return True
+            todo.extend(item[k] for k in ("response","success","cache","replaced","data","result")
+                        if k in item)
+    return False
+
+def complete(raw, *, minimum=20000):
+    if not raw or len(raw)<minimum:
         return False
     try:
         buf=raw.strip()
@@ -101,7 +128,7 @@ def complete(raw):
             buf=b"".join(unquote_to_bytes(buf).split())
             buf=base64.b64decode(buf+b"="*(-len(buf)%4),validate=True)
         obj=json.loads(buf)
-        return isinstance(obj,(dict,list)) and bool(obj)
+        return _inventory(obj)
     except (ValueError,RecursionError):
         return False
 
@@ -112,7 +139,7 @@ def digest(p):
 def publish(source,dest):
     raw=source.read_bytes()
     if not complete(raw):
-        raise Problem("文件待核验","候选文件尚不完整或格式无法确认。","仍在运行时可等待下一次检查，结束后请勿导入未确认的文件。")
+        raise Problem("文件待核验","未确认完整的游戏数据，可能是错误响应或文件尚未写完。","仍在运行时可等待下一次检查，结束后请勿导入未确认的文件。")
     expected=hashlib.sha256(raw).digest()
     dest.parent.mkdir(parents=True,exist_ok=True)
     if dest.exists():

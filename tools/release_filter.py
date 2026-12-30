@@ -55,6 +55,8 @@ def audit(bundle):
         if name.endswith(".pyz"):
             lib=exe.open_embedded_archive(name)
             for module in lib.toc:
+                if module.split(".")[0]=="PyInstaller" or module.startswith(("mitmproxy_rs._pyinstaller","mitmproxy.utils.pyinstaller")):
+                    raise ValueError("Build-only code leaked into payload: " + module)
                 inspect(module,lib.extract(module,raw=True) or b"")
                 count+=1
     if not count:

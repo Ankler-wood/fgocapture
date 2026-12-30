@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent,prefix="test-guidance
     cap.began=time.monotonic()-65
     assert len(cap.monitor_once())==2 and all(e[2]=="仍在等待" for e in sent)
     jp,cn=cap.devices
-    raw=json.dumps({"userItem":[],"padding":"test"*6000}).encode()
+    raw=json.dumps({"userItem":[{"id":1}],"padding":"test"*6000}).encode()
     for d in cap.devices:
         (d.outdir/"chaldea").mkdir()
         (d.outdir/"status.json").write_text(json.dumps({"has_chaldea":True,"region":"日服" if d==jp else "简中服-安卓区","uid":"FAKE-PRIVATE"}))

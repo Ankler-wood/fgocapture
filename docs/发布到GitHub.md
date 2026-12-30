@@ -13,9 +13,14 @@
 .venv\Scripts\python.exe -B tests\selftest_instances.py
 .venv\Scripts\python.exe -B tests\selftest_guidance.py
 .venv\Scripts\python.exe -B tests\selftest_reports.py
+.venv\Scripts\python.exe -B tests\selftest_names.py
+.venv\Scripts\python.exe -B tests\selftest_body_names.py
+.venv\Scripts\python.exe -B tests\selftest_import_guard.py
 ~~~
 
 ## 构建
+
+- 发布前核对实际依赖与 tools/notices 下的两个离线附录。升级组件时同步更新对应版本的版权、许可、通知及适用的源码提供方式。runtime.txt 汇集构建环境中的 Python、Python 包、载荷自带许可及上游 Tcl/Tk 和 mitmproxy_rs 许可，重复文本合并署名。platform-tools-36.0.0.txt 保留 Google 发行通知，统一换行、两处混合缩进和行尾空白。仅将这两份通知追加至发行包 readme.txt。
 
 运行 build_exe.bat 可生成本地未签名版本。同名发行包或 EXE 存在时停止，不覆盖。只需验证内嵌载荷时可运行 build_exe.bat --payload-only。工具会重新生成 build、dist 和 tools/app.zip，请在独立工作目录内执行。
 

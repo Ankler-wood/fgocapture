@@ -6,7 +6,7 @@ import tempfile
 import threading
 import zipfile
 
-VERSION="1.0.7"
+VERSION="1.0.8"
 STEPS=("初始化","检测","启动复查","权限确认","证书检查","输出检查","启动引擎",
        "配置代理","准备游戏","运行检查","保存文件","收尾","结果","导出报告","界面","后台")
 

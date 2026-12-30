@@ -24,6 +24,7 @@ import sys
 import time
 import instances
 import guidance as guide
+import server_names as names
 import diagnostics
 import copy
 from dataclasses import dataclass, field
@@ -33,7 +34,7 @@ from typing import Dict, List, Optional
 
 FROZEN = bool(getattr(sys, "frozen", False))
 NO_WINDOW = getattr(subprocess,"CREATE_NO_WINDOW",0) if len(sys.argv)==1 or sys.argv[1:2]==["--mitmdump"] else 0
-CANDIDATE = "1.0.7"
+CANDIDATE = "1.0.8"
 assert CANDIDATE==diagnostics.VERSION
 MIN_REVERSE_SDK = 21
 if FROZEN:
@@ -49,36 +50,35 @@ CA_DIR_REMOTE = "/data/local/tmp/fgo_cacerts"
 
 # 已知的客户端 → (key, 显示名)。注意顺序：华为服包名里同时含 bilibili 和 huawei。
 PACKAGE_RULES = [
-    ("huawei", "华为渠道服", ("com.bilibili.fgo.huawei", "com.huawei.fgo")),
-    ("jp", "日服", ("com.aniplex.fategrandorder",)),
-    ("bilibili", "简中B服", ("com.bilibili.fatego",)),
+    ("huawei", names.CHANNEL, ("com.bilibili.fgo.huawei", "com.huawei.fgo")),
+    ("jp", names.JAPAN, ("com.aniplex.fategrandorder",)),
+    ("bilibili", names.ANDROID, ("com.bilibili.fatego",)),
 ]
 
 # 简中服各渠道的包名后缀 -> 显示名（com.bilibili.fgo.<后缀>）
-CN_CHANNELS = {
-    "huawei": "华为渠道服", "honor": "荣耀渠道服",
-    "bilibili": "简中B服", "xiaomi": "小米渠道服", "mi": "小米渠道服",
-    "oppo": "OPPO渠道服", "vivo": "vivo渠道服",
-    "yyb": "应用宝渠道服", "tencent": "应用宝渠道服", "tx": "应用宝渠道服",
-    "4399": "4399渠道服", "9game": "九游渠道服", "uc": "UC渠道服",
-    "meizu": "魅族渠道服", "samsung": "三星渠道服", "lenovo": "联想渠道服",
-    "baidu": "百度渠道服", "360": "360渠道服", "sogou": "搜狗渠道服",
-    "mumu": "MuMu渠道服", "bili": "简中B服",
-}
+CN_CHANNELS = dict.fromkeys((
+    "huawei", "honor", "xiaomi", "mi", "oppo", "vivo", "yyb", "tencent", "tx",
+    "4399", "9game", "uc", "meizu", "samsung", "lenovo", "baidu", "360", "sogou", "mumu",
+), names.CHANNEL)
+CN_CHANNELS.update(bilibili=names.ANDROID, bili=names.ANDROID)
+
+# A shared caption must never decide what can run together. Retain legacy alias
+# exclusions without changing --map / --only keys or the engine label.
+CHANNEL_ALIASES = {"mi":"xiaomi", "tx":"yyb", "tencent":"yyb", "bili":"bilibili"}
 
 # 兜底：按包名关键字猜（顺序有意义）
 NAME_RULES = [
-    ("us", "美服", "fategrandorder.en"),
-    ("kr", "韩服", "fategrandorderkr"),
-    ("kr", "韩服", "fategrandorder.kr"),
-    ("tw", "繁中服", "fategrandch"),
-    ("tw", "繁中服", "fgetw"),
-    ("tw", "繁中服", "komoe"),
-    ("huawei", "华为渠道服", "huawei"),
-    ("jp", "日服", "fategrandorder"),
-    ("jp", "日服", "aniplex"),
-    ("bilibili", "简中B服", "fatego"),
-    ("bilibili", "简中B服", "biligame"),
+    ("us", names.OTHER, "fategrandorder.en"),
+    ("kr", names.OTHER, "fategrandorderkr"),
+    ("kr", names.OTHER, "fategrandorder.kr"),
+    ("tw", names.TRADITIONAL, "fategrandch"),
+    ("tw", names.TRADITIONAL, "fgetw"),
+    ("tw", names.TRADITIONAL, "komoe"),
+    ("huawei", names.CHANNEL, "huawei"),
+    ("jp", names.JAPAN, "fategrandorder"),
+    ("jp", names.JAPAN, "aniplex"),
+    ("bilibili", names.ANDROID, "fatego"),
+    ("bilibili", names.ANDROID, "biligame"),
 ]
 
 ADB_CANDIDATES = [
@@ -198,12 +198,12 @@ def open_ports(ports: List[int], timeout: float = 0.35) -> List[int]:
 KNOWN_DISPLAY = {k: d for k, d, _ in PACKAGE_RULES}
 for _suffix, _disp in CN_CHANNELS.items():
     KNOWN_DISPLAY.setdefault(_suffix, _disp)
-KNOWN_DISPLAY.update({"cn_channel": "简中渠道服", "unknown": "未识别FGO",
-                      "us": "美服", "tw": "繁中服", "kr": "韩服"})
+KNOWN_DISPLAY.update({"cn_channel": names.CHANNEL, "unknown": "未识别FGO",
+                      "us": names.OTHER, "tw": names.TRADITIONAL, "kr": names.OTHER})
 
 
 def display_for(key: str) -> str:
-    return KNOWN_DISPLAY.get(key, key)
+    return KNOWN_DISPLAY.get(key, "未识别FGO")
 
 
 ADB_NAMES = ("adb.exe", "HD-Adb.exe")
@@ -502,6 +502,27 @@ class Device:
     aliases: tuple = ()
     choices: list = field(default_factory=list)
     skipped: int = 0
+    observed_region: Optional[str] = ""
+
+    @property
+    def channel_group(self):
+        # Distinct unrecognized suffixes have a shared fallback key.
+        return (CHANNEL_ALIASES.get(self.key,self.key), self.pkg if self.key=="cn_channel" else "")
+
+    @property
+    def client(self):
+        return self.choice_name((self.key,self.display,self.pkg))
+
+    def choice_name(self,choice):
+        label=choice[1]
+        same=[item for item in self.choices if item[1]==label]
+        return f"应用 {same.index(choice)+1}  {label}" if len(same)>1 and choice in same else label
+
+    @property
+    def visible(self):
+        if self.observed_region is None:
+            return "区服待确认"
+        return names.caption(self.observed_region) or self.client or "未识别FGO"
 
     @property
     def instance(self):
@@ -515,10 +536,11 @@ class Device:
         if choice not in self.choices:
             raise RuntimeError("游戏渠道已变化，请重新检测。")
         self.key,self.display,self.pkg=choice
+        self.observed_region=""
 
     @property
     def title(self) -> str:
-        return "%s / %s" % (self.display or "未识别", self.serial)
+        return "%s / %s" % (self.visible, self.serial)
 
 
 def emulator_hint(props: str, packages: List[str]) -> str:
@@ -640,6 +662,7 @@ class Capture:
         self.reported_failure=False
         self.adb = None
         self.devices: List[Device] = []
+        self.picked_apps={}
         self.procs: List[subprocess.Popen] = []
         self.flags: Dict[str, dict] = {}
         self.cleanup_failed = False
@@ -782,9 +805,12 @@ class Capture:
                 continue
             only=(self.args.only or "").split(",")
             matches=[x for x in device.choices if x[0] in (keys or only)]
+            picked=self.picked_apps.get(device.serial)
+            if picked and len(matches)>1:
+                matches=[x for x in matches if x[2]==picked.pkg]
             if len(matches)==1:
                 device.select_game(matches[0])
-            elif keys and len(device.choices)>1:
+            elif (keys or (len(matches)>1 and len({x[0] for x in matches})==1)) and len(device.choices)>1:
                 raise RuntimeError("请指定该实例中唯一的已安装渠道。")
             elif keys:
                 key = next(iter(keys))
@@ -793,8 +819,6 @@ class Capture:
                 if not device.pkg:
                     device.pkg = next((n for k, _, names in PACKAGE_RULES if k == key
                                        for n in names), "")
-        # --map changes labels only. Never fabricate an undiscovered device.
-
     def _identify(self, device):
         props = self._checked(device, "shell",
             "getprop ro.product.model; getprop ro.build.version.release; "
@@ -828,15 +852,16 @@ class Capture:
             one=Device(device.serial,packages=[pkg])
             self._classify(one)
             if one.key and one.key!="unknown":
-                choices.setdefault(one.key,(one.key,one.display,pkg))
+                choice_id=(one.key,pkg) if one.display in (names.CHANNEL,names.OTHER) else one.key
+                choices.setdefault(choice_id,(one.key,one.display,pkg))
         if device.key in choices:
             choices[device.key]=(device.key,device.display,device.pkg)
         device.choices=list(choices.values())
 
     def _classify(self, device: Device) -> None:
         # 1) 已知包名
-        for key, display, names in PACKAGE_RULES:
-            for name in names:
+        for key, display, package_names in PACKAGE_RULES:
+            for name in package_names:
                 if name in device.packages:
                     device.key, device.display, device.pkg = key, display, name
                     return
@@ -846,11 +871,11 @@ class Capture:
                 suffix = pkg.rsplit(".", 1)[-1].lower()
                 display = CN_CHANNELS.get(suffix)
                 if display:
-                    device.key = "huawei" if suffix == "huawei" else suffix
+                    device.key = suffix
                     device.display, device.pkg = display, pkg
                     return
-                # 认不出具体渠道，但至少知道是简中渠道服
-                device.key, device.display, device.pkg = "cn_channel", "简中渠道服", pkg
+                # 认不出具体渠道，但至少知道是渠道服
+                device.key, device.display, device.pkg = "cn_channel", names.CHANNEL, pkg
                 return
         # 3) 关键字兜底
         for key, display, token in NAME_RULES:
@@ -908,33 +933,35 @@ class Capture:
         chosen.sort(key=lambda d: ("huawei", "bilibili", "jp").index(d.key) if d.key in ("huawei", "bilibili", "jp") else 9)
         self.devices = chosen
         port = self.args.port_base
+        used={}
         for device in chosen:
             # 上一次运行残留的监听会让新引擎 bind 失败，直接跳过被占用的端口
             device.port = free_port(port)
             port = device.port + 1
-            device.outdir = base / device.display
+            index=used.get(device.display,0)+1
+            used[device.display]=index
+            device.outdir=base/(device.display if index==1 else f"{device.display}_{index:02d}")
 
     # ------------------------------------------------------------- 打印
     def show_devices(self) -> None:
         if not self.devices:
             print("（没有设备）")
             return
-        print("\n%-18s %-10s %-7s %-6s %-12s %s" % ("序列号", "机型", "安卓", "root", "识别为", "游戏包名"))
+        print("\n%-18s %-10s %-7s %-6s %s" % ("序列号", "机型", "安卓", "root", "识别为"))
         print("-" * 96)
         for device in self.devices:
-            print("%-18s %-10s %-7s %-6s %-12s %s" % (
+            print("%-18s %-10s %-7s %-6s %s" % (
                 device.serial, device.model[:10], device.android or "?",
-                  "已是" if device.root else "未确认", device.display or "未识别",
-                device.pkg or "-"))
+                  "已是" if device.root else "未确认", device.client or "未识别"))
             state={"unauthorized":"待授权，请核对本机授权提示","authorizing":"正在等待授权","offline":"离线，请检查模拟器端调试连接"}.get(device.connection,device.connection)
             print("  %s，实际 SDK %s，连接 %s，入口 %d %s" % (device.instance, device.sdk or "未知",
                   state,len(device.aliases),device.issue))
             if len(device.choices)>1:
-                print("  可选渠道 --only "+",".join(t[0] for t in device.choices))
+                print("  可选渠道 "+ "、".join(device.choice_name(t) for t in device.choices))
         print("在线实例 %d 台" % sum(d.counted for d in self.devices))
         unknown = [d for d in self.devices if d.counted and not d.key]
         if unknown:
-            print("\n[i] %d 台没识别到 FGO，可用 --map %s=jp|bilibili|huawei 手动指定"
+            print("\n[i] %d 台没识别到 FGO，可用 --map %s=渠道键 手动指定"
                   % (len(unknown), unknown[0].serial))
         print()
 
@@ -1398,10 +1425,16 @@ class Capture:
         for d in self.devices:
             if d.serial in self.exported or d.serial in self.file_errors:
                 continue
+            region=guide.status(d.outdir)[1] if d.serial in self.guarded_output else ""
+            if region and region!=d.observed_region:
+                d.observed_region=region
+                lines.append(d.instance+" "+d.visible+" 正在等待目标文件")
+                if self.send:
+                    self.send(("region",d.serial,d.visible))
             if self.began is not None and time.monotonic()-self.began>=60:
                 self.note(d,"仍在等待","已等待至少 60 秒，尚未确认目标文件。",
                           "核对实例和渠道，确认游戏已进入公告页。可继续等，或停止并检查网络。")
-                lines.append(d.display+" 仍在等待目标文件")
+                lines.append(d.visible+" 仍在等待目标文件")
         return lines
 
     # ------------------------------------------------------------- 引擎配置
@@ -1418,8 +1451,16 @@ class Capture:
 
     # ------------------------------------------------------------- 导出
     def _label_for(self,device):
-        suffix=guide.status(device.outdir)[1].replace("简中服-","")
-        return device.display if suffix in device.display else device.display+"_"+suffix
+        # Allocate only against this run's own successful exports. An existing
+        # unrelated file still goes through the original no-overwrite guard.
+        label=device.visible
+        used={item[0] for item in self.records.values()}
+        if label not in used:
+            return label
+        n=2
+        while f"{label}_{n:02d}" in used:
+            n+=1
+        return f"{label}_{n:02d}"
 
     def export_ready(self):
         newly=[]
@@ -1434,13 +1475,24 @@ class Capture:
                     if guide.status(d.outdir)[0]:
                         raise guide.Problem("文件待核验","已收到生成标记，尚未找到原始文件。","等待写入完成，若持续无文件请检查磁盘和目录权限。")
                     continue
-                label=self._label_for(d)
-                dest=self.run_dir/"导入文件"/(label+"_toplogin.json")
-                checksum,size=guide.publish(files[0],dest)
-                self.records[d.serial]=(label,dest,checksum,guide.status(d.outdir)[1])
+                for source in files:
+                    region=guide.status(d.outdir,source.name)[1]
+                    previous=d.observed_region
+                    d.observed_region=region or None
+                    label=self._label_for(d)
+                    dest=self.run_dir/"导入文件"/(label+"_toplogin.json")
+                    try:
+                        checksum,size=guide.publish(source,dest)
+                    except guide.Problem as problem:
+                        d.observed_region=previous
+                        if problem.details[0]!="文件待核验" or source==files[-1]:
+                            raise
+                        continue
+                    break
+                self.records[d.serial]=(label,dest,checksum,d.observed_region or "")
                 self.exported.add(d.serial)
                 self.file_errors.pop(d.serial,None)
-                newly.append((label,dest,size))
+                newly.append((d.visible,dest,size))
                 self.note(d,"已生成","本次文件已写入，等待其余实例或收尾。","请勿外传文件。")
             except (OSError,guide.Problem) as exc:
                 detail=guide.explain(exc,"保存文件")
@@ -1452,7 +1504,14 @@ class Capture:
         return newly
 
     def _exported_entries(self):
-        return [(label,dest) for k,(label,dest,_,_) in self.records.items() if k in self.exported]
+        entries=[]
+        for i,d in enumerate(self.devices,1):
+            if d.serial in self.exported:
+                _,dest,_,region=self.records[d.serial]
+                label=names.caption(region) or "区服待确认"
+                instance=d.instance if d.number else f"实例 {i}"
+                entries.append((f"{instance} · {label}",dest))
+        return entries
 
     def verify_outputs(self):
         for d in self.devices:
@@ -1479,8 +1538,8 @@ class Capture:
         lines = ["Chaldea 导入文件（原样导入，勿改内容）", ""]
         for label, dest in entries:
             lines.append("%s -> %s（%.1f MB）" % (label, dest.name, dest.stat().st_size / 1024 / 1024))
-        lines += ["", "Chaldea → 工具箱/导入数据 → 选择对应区服 → 选上面的文件。",
-                  "文件名里带「简中服-安卓区 / iOS区 / 渠道服」的，就选对应那个区服。", ""]
+        lines += ["", "在 Chaldea 的导入功能中选择 HTTPS 抓包，核对账号和区服后选择本次原始文件。",
+                  "导入前请按结果页核对实例、区服和目标账号。文件名中的序号仅用于避免重名。", ""]
         try:
             (exports / "README.txt").write_text("\n".join(lines), encoding="utf-8")
         except Exception:
@@ -1503,11 +1562,12 @@ class Capture:
             "",
             "目录对应关系：",
         ]
-        for device in self.devices:
-            lines.append("  %-12s <- %s  %s" % (device.display or "未识别", device.serial, device.pkg or "-"))
+        for i,device in enumerate(self.devices,1):
+            instance=device.instance if device.number else f"实例 {i}"
+            lines.append("  %-12s <- %s  %s" % (device.outdir.name, instance, device.serial))
         lines += [
             "",
-            "这次抓到的服：",
+            "本次导入文件（导入前请核对目标账号）：",
         ]
         entries = self._exported_entries()
         if entries:
@@ -1583,7 +1643,7 @@ class Capture:
         except Exception:
             pass
         if removed:
-            print("\n[i] 已清理中间文件，只保留「导入文件」目录（%d 个服的明细已删除）" % removed)
+            print("\n[i] 已删除 %d 个实例的中间明细。导入文件及其余明细请勿外传。" % removed)
             print("    下次想保留明细排查，加 --keep-all")
 
     # ------------------------------------------------------------- 入口
@@ -1701,8 +1761,8 @@ class Capture:
         if status!=self.phase:
             self.journal.status(status,"保存文件" if status not in ("等待数据","仍在等待") else self.phase,d)
         if self.send:
-            self.send(("row",d.serial,status,reason,action))
-        print("[i] %s %s · %s · %s %s %s" % (d.instance,d.display,self.phase,status,reason,action))
+            self.send(("row",d.serial,status,reason,action,"",d.visible))
+        print("[i] %s %s · %s · %s %s %s" % (d.instance,d.visible,self.phase,status,reason,action))
 
     def desktop(self,picked,send,cancel):
         session=Capture(copy.copy(self.args))
@@ -1737,7 +1797,7 @@ class Capture:
                 self.journal.status(failure[0],self.phase,self.current)
             code=str(exc).split(" ",1)[0]
             prefix=code if re.fullmatch("CA_[A-Z_]+",code) else ""
-            who=self.current.instance+" "+self.current.display if self.current else "本次任务"
+            who=self.current.instance+" "+self.current.visible if self.current else "本次任务"
             print("[!]",who,self.phase,prefix,*failure)
             if failure[0]=="客户端缺失":
                 rc=2
@@ -1766,12 +1826,13 @@ class Capture:
                     reason=detail+"未确认。"+reason
                     status,action="恢复待核对",guide.RESTORE
                 path=""
+                region=""
                 if key in self.exported and key in self.records:
                     _,dest,_,region=self.records[key]
                     path=str(dest.absolute())
-                    reason+="  区服："+(region or "请按本人账号核对")
+                    reason+="  区服："+(names.caption(region) or "待确认，请核对目标账号")
                 self.journal.add(("OK" if key in self.verified else "FILE") if path else "NONE","结果",d)
-                self.send(("result",key,status,reason,action,path))
+                self.send(("result",key,status,reason,action,path,names.caption(region) or ("区服待确认" if path else "")))
             if not self.touched and not self.restore_errors and not self.engine_uncertain:
                 self.journal.add("IDLE","收尾")
             self.journal.add("DONE","结果")
@@ -1785,6 +1846,7 @@ class Capture:
             selected={r.device.serial:r.identity() for r in picked if r.ready}
             if not selected or len(selected)!=len(picked):
                 raise RuntimeError("实例选择无效，未启动。")
+            self.picked_apps={r.device.serial:r.device for r in picked}
             self.args.serial=list(selected)
             self.args.map=",".join(r.device.serial+"="+r.device.key for r in picked if len(r.device.choices)>1)
             self.devices.clear()
@@ -1809,7 +1871,7 @@ class Capture:
 
         print("\n抓包计划：")
         for device in targets:
-            print("  %-10s %-18s 端口 %d -> %s" % (device.display, device.serial, device.port, device.outdir))
+            print("  %-10s %-18s 端口 %d -> %s" % (device.client, device.serial, device.port, device.outdir))
         if self.args.dry_run:
             return 0
         if not interactive and not self.args.check_trust and self.args.serial and not self.args.start:
@@ -1822,6 +1884,7 @@ class Capture:
 
         if (len({d.binding or ("serial",d.serial) for d in targets}) != len(targets)
                 or len({d.serial for d in targets}) != len(targets)
+                or len({d.channel_group for d in targets}) != len(targets)
                 or len({d.outdir for d in targets}) != len(targets)):
             raise RuntimeError("目标或输出目录重复")
         for d in targets:
@@ -2018,7 +2081,7 @@ def start_logging() -> None:
         sys.stdout = _Tee(sys.stdout, handle)
         sys.stderr = _Tee(sys.stderr, handle)
         print("[i] 日志：%s" % path)
-        print("[i] 模式：%s / argv：%s" % ("exe" if FROZEN else "源码", sys.argv))
+        print("[i] 模式：%s" % ("exe" if FROZEN else "源码"))
     except Exception:
         pass
 
@@ -2093,18 +2156,18 @@ def main() -> int:
         return import_main(argv[1:])
 
     parser = argparse.ArgumentParser(
-        description="FGO 三服多模拟器抓包（华为渠道服 / 简中B服 / 日服）")
+        description="FGO 多模拟器抓包（"+"、".join(names.PUBLIC)+"）")
     parser.add_argument("--adb", help="adb.exe 路径")
     parser.add_argument("--out", help="输出根目录（默认 out/<时间戳>）")
     parser.add_argument("--port-base", type=int, default=8081, help="起始代理端口")
     parser.add_argument("--adb-version", action="store_true", help="只检查本地 ADB 版本，不连接设备")
-    parser.add_argument("--only", help="只抓这些服，逗号分隔：jp,bilibili,huawei")
+    parser.add_argument("--only", help="按原渠道键筛选，逗号分隔")
     parser.add_argument("--serial", action="append", help="仅选择 --list 列出的实例，可重复")
     parser.add_argument("--start", action="store_true", help="确认启动抓包，搭配 --serial 使用")
     parser.add_argument("--check-trust", action="store_true", help="单实例只读检查现有信任配置，不启动引擎或游戏")
     parser.add_argument("--network-test", action="store_true", help="指定单个在线实例，仅合成 HTTP，不切换系统代理")
     parser.add_argument("--test-web", action="store_true", help="诊断时额外转发 Microsoft 联网检查 HEAD")
-    parser.add_argument("--map", help="手动映射：emulator-5554=jp,emulator-5556=bilibili")
+    parser.add_argument("--map", help="手动映射：设备序列号=渠道键")
     parser.add_argument("--list", action="store_true", help="只列出设备识别结果")
     parser.add_argument("--dry-run", action="store_true", help="发现设备并打印计划，不请求 root 或写代理")
     parser.add_argument("--clean", action="store_true", help="已停用跨会话清理，避免误删原配置")
@@ -2112,7 +2175,7 @@ def main() -> int:
     parser.add_argument("--duration", type=int, default=0, help="抓多少秒后自动停（0=一直抓）")
     parser.add_argument("--flow-dump", action="store_true", help="额外写 traffic.flow（可用 mitmweb 打开）")
     parser.add_argument("--keep-ca", action="store_true", help="退出时不卸载系统证书")
-    parser.add_argument("--ignore", help="不做解密的域名正则（逗号分隔），默认已排除 HMS/bilibili SDK 等")
+    parser.add_argument("--ignore", help="不做解密的域名正则（逗号分隔），默认已排除部分登录服务等")
     parser.add_argument("--auto-stop", action="store_true",
                         help="所有服都拿到导入文件后自动停止（不带参数双击运行时默认开启）")
     parser.add_argument("--no-kill", action="store_true",

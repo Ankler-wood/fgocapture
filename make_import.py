@@ -9,9 +9,10 @@
     FGOCapture.exe --make-import <文件>
 
 生成（与输入同级的 chaldea/ 目录下）：
-    toplogin_<时间>.json           ← 原样响应体，Chaldea 直接导入
+    toplogin_<时间>.json           ← 原样响应体，仅通过初步检查，请核对账号和区服
     toplogin_<时间>.decoded.json   ← 解码后的明文 json（备用 / 方便人看）
 """
+from guidance import complete
 import base64
 import json
 import sys
@@ -42,6 +43,9 @@ def _read_source(src: Path) -> bytes:
         return src.read_bytes()
     data = json.loads(src.read_text(encoding="utf-8"))
     resp = data.get("response") or {}
+    status = resp.get("status")
+    if status is not None and (not 200 <= int(status) < 300 or int(status) == 206):
+        raise ValueError("响应未成功或仅包含部分数据，请核对原文件")
     body = resp.get("body")
     if body is None:
         raise ValueError("这条 flow 没存正文（可能被 stream 掉了），换 .raw 或重抓")
@@ -58,11 +62,14 @@ def _target_dir(src: Path) -> Path:
 def make_import(src) -> Path:
     src = Path(src)
     raw = _read_source(src)
+    # Explicit legacy conversion has no minimum file size. Keep the original bytes.
+    if not complete(raw, minimum=0):
+        raise ValueError("未确认游戏数据，请检查文件是否为空、截断或来自错误响应")
     payload = payload_from_bytes(raw)
 
     if payload:
         hit = [m.decode() for m in MARKERS if m in payload]
-        print("[i] 解码出 %d 字节 JSON，命中字段：%s" % (len(payload), ", ".join(hit) or "无"))
+        print("[i] 核对 %d 字节 JSON，命中字段：%s" % (len(payload), ", ".join(hit) or "无"))
         if hit:
             try:
                 succ = json.loads(payload).get("cache", {}).get("replaced", {})
@@ -70,18 +77,30 @@ def make_import(src) -> Path:
                       % (len(succ.get("userSvt", [])), len(succ.get("userItem", []))))
             except Exception:
                 pass
-    else:
-        print("[!] 没认出这坨数据（既不是 json 也不是 base64），仍然原样保存")
+
 
     outdir = _target_dir(src)
     outdir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    target = outdir / ("toplogin_%s.json" % stamp)
-    target.write_bytes(raw)
-    print("[OK] %s（%d 字节）" % (target, len(raw)))
+    # Two legacy inputs may target the same directory in the same second.
+    for seq in range(10000):
+        name = stamp if not seq else f"{stamp}_{seq:02d}"
+        target = outdir / ("toplogin_%s.json" % name)
+        prev = outdir / ("toplogin_%s.decoded.json" % name)
+        if prev.exists():
+            continue
+        try:
+            with target.open("xb") as f:
+                f.write(raw)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError("导入文件重名，请选择独立目录")
+    print("[OK] 已生成文件，请核对账号和区服，尚未导入。%s（%d 字节）" % (target, len(raw)))
     if payload and payload != raw:
-        prev = outdir / ("toplogin_%s.decoded.json" % stamp)
-        prev.write_bytes(payload)
+        with prev.open("xb") as f:
+            f.write(payload)
         print("[OK] %s（解码版）" % prev)
     return target
 

@@ -25,6 +25,8 @@
 """
 from __future__ import annotations
 
+import server_names as names
+from guidance import complete
 import base64
 import csv
 import json
@@ -62,7 +64,7 @@ ASSET_RE = re.compile(
     r"\.(png|jpe?g|webp|gif|mp3|ogg|m4a|wav|mp4|zip|apk|dat|bin|assetbundle|"
     r"unity3d|bundle|bytes)(\?|$)", re.I
 )
-# 凭据字段（Chaldea 需要 authkey + user_id）
+# 本地明细中的敏感字段，禁止分享
 CRED_KEY_RE = re.compile(
     r"^(authkey|auth_key|user_?id|uid|device_?id|secret|token|session_?key)$", re.I
 )
@@ -173,7 +175,7 @@ class FgoCapture:
     def __init__(self) -> None:
         self.out = Path(os.environ.get("FGO_OUTDIR", "out"))
         self.label = os.environ.get("FGO_LABEL", "unknown")
-        self.display = os.environ.get("FGO_DISPLAY", self.label)
+        self.display = names.caption("",os.environ.get("FGO_DISPLAY","")) or "未识别FGO"
         self.device = os.environ.get("FGO_DEVICE", "")
         self.pkg = os.environ.get("FGO_PKG", "")
         self.dump_flow = os.environ.get("FGO_DUMP_FLOW", "0") == "1"
@@ -182,6 +184,7 @@ class FgoCapture:
         self.stats = {"total": 0, "game": 0, "asset": 0, "skipped": 0}
         self.auth: dict = {}
         self.chaldea_files: list = []
+        self.file_regions = {}
         self.region: str = ""
         self._index_fh = None
         self._index = None
@@ -237,7 +240,7 @@ class FgoCapture:
         self._write_summary()
         self._write_status(force=True)
         _log("info", "[%s] 结束：共 %d 条，游戏接口 %d 条，凭据 %s",
-             self.display, self.stats["total"], self.stats["game"],
+             self.visible, self.stats["total"], self.stats["game"],
              "已抓到" if self.auth.get("authkey") else "未抓到")
 
     # ------------------------------------------------------------ 事件回调
@@ -247,35 +250,16 @@ class FgoCapture:
     def response(self, flow: http.HTTPFlow) -> None:
         try:
             self._handle(flow)
-        except Exception as exc:  # 抓包插件绝不能把流量打挂
-            _log("warn", "[%s] 处理失败 %s: %r", self.display, flow.request.path, exc)
+        except Exception:  # 抓包插件绝不能把流量打挂
+            _log("warn", "[%s] 处理失败", self.visible)
         finally:
             self._write_status()
 
     def error(self, flow: http.HTTPFlow) -> None:
-        self._log_error("%s %s -> %s" % (flow.request.method,
-                                         flow.request.pretty_url, flow.error))
+        self._log_error("[%s] 请求未完成" % self.visible)
 
     def tls_failed_client(self, data) -> None:
-        # 尽量把是谁失败记下来，否则日志里全是 '?' 没法排查
-        sni = ""
-        for attr in ("conn", "context"):
-            obj = getattr(data, attr, None)
-            for name in ("sni", "servername"):
-                value = getattr(obj, name, None)
-                if isinstance(value, str) and value:
-                    sni = value
-                    break
-            if sni:
-                break
-        client = getattr(getattr(data, "client_conn", None), "peername", None)
-        if not sni:
-            try:
-                sni = str(getattr(data.conn, "sni", "")) or ""
-            except Exception:
-                sni = ""
-        self._log_error("TLS 握手失败 sni=%s client=%s（该域名没被忽略，客户端又不信任我们的证书）"
-                        % (sni or "?", client or "?"))
+        self._log_error("[%s] TLS 握手失败，客户端未完成连接" % self.visible)
 
     # ------------------------------------------------------------ 主处理
     def _handle(self, flow: http.HTTPFlow) -> None:
@@ -305,11 +289,11 @@ class FgoCapture:
 
         if cred_hit and is_game:
             self._record_auth(flow, cred_hit)
-        if is_game and not self.region:
+        if is_game and not self.region and not self.file_regions:
             found = detect_region(host)
             if found:
                 self.region = found
-                _log("info", "[%s] 识别到区服：%s（%s）", self.display, found, host)
+                _log("info", "识别到区服：%s", self.visible)
 
         if is_noise and not is_game:
             self.stats["skipped"] += 1
@@ -326,7 +310,7 @@ class FgoCapture:
         record = self._build_record(flow, host, kind, cred_hit, is_asset)
         name = "%05d_%s_%s_%s.json" % (
             self.seq, datetime.now().strftime("%H%M%S"),
-            req.method, _slug(host + path),
+            req.method, kind,
         )
         folder = "game" if is_game else "flows"
         target = self.out / folder / name
@@ -347,8 +331,7 @@ class FgoCapture:
         self._maybe_export_chaldea(flow, path)
 
         if is_game:
-            _log("info", "[%s] %s %s%s -> %s", self.display, req.method, host,
-                 path[:70], resp.status_code if resp else "-")
+            _log("info", "[%s] %s -> %s", self.visible, req.method, resp.status_code if resp else "-")
 
     def _build_record(self, flow, host, kind, cred_hit, is_asset) -> dict:
         req, resp = flow.request, flow.response
@@ -468,21 +451,33 @@ class FgoCapture:
                 dbg = self.out / "chaldea" / "_raw"
                 dbg.mkdir(parents=True, exist_ok=True)
                 stamp_dbg = datetime.now().strftime("%Y%m%d-%H%M%S")
-                (dbg / ("%s_%s.raw" % (stamp_dbg, _slug(path, 30)))).write_bytes(raw)
-                _log("warn", "[%s] %s%s 有 %d 字节响应但没认出账号数据，已存原文到 chaldea/_raw",
-                     self.display, flow.request.pretty_host, path[:50], len(raw))
+                (dbg / ("%s_%s.raw" % (stamp_dbg, self.seq))).write_bytes(raw)
+                _log("warn", "[%s] 有 %d 字节响应未识别，已存原文到 chaldea/_raw", self.visible, len(raw))
             return
 
+        if not 200 <= resp.status_code < 300 or resp.status_code == 206 or not complete(raw):
+            _log("warn", "[%s] 未确认完整的游戏数据，继续等待", self.visible)
+            return
         folder = self.out / "chaldea"
         folder.mkdir(exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        # Only use evidence from this response to label the exported body.
+        stem = stamp
+        n = 1
+        while (folder / ("toplogin_%s.json" % stem)).exists() or (folder / ("toplogin_%s.decoded.json" % stem)).exists():
+            n += 1
+            stem = f"{stamp}_{n:02d}"
+        stamp = stem
         target = folder / ("toplogin_%s.json" % stamp)
-        target.write_bytes(raw)  # 逐字节原样保存
+        self.region = detect_region(flow.request.pretty_host or "")
+        self.file_regions[target.name] = self.region
+        self._write_status(force=True)
+        with target.open("xb") as stream:
+            stream.write(raw)  # 逐字节原样保存
         if payload is not raw:
             (folder / ("toplogin_%s.decoded.json" % stamp)).write_bytes(payload)
         self.chaldea_files.append(target.name)
-        _log("info", "[%s] ★ Chaldea 导入文件：%s（%d 字节，来自 %s%s）",
-             self.display, target, len(raw), flow.request.pretty_host, path[:40])
+        _log("info", "[%s] ★ Chaldea 导入文件：%s（%d 字节）", self.visible, target, len(raw))
 
     # ------------------------------------------------------------ 辅助
     def _write_status(self, force: bool = False) -> None:
@@ -498,6 +493,7 @@ class FgoCapture:
             "has_authkey": bool(self.auth.get("authkey")),
             "has_chaldea": bool(self.chaldea_files),
             "region": self.region,
+            "file_regions": self.file_regions,
             "uid": self.auth.get("user_id") or self.auth.get("uid") or "",
         })
         try:
@@ -514,15 +510,16 @@ class FgoCapture:
         except Exception:
             pass
 
+    @property
+    def visible(self):
+        return names.caption(self.region) or ("区服待确认" if self.file_regions else self.display)
+
     def _write_summary(self) -> None:
-        cred = {k: v for k, v in self.auth.items()
-                if k in ("authkey", "user_id", "uid", "deviceid", "device_id")}
         lines = [
-            "# %s 抓包结果" % self.display,
+            "# %s 抓包结果" % self.visible,
             "",
             "- 设备：`%s`" % self.device,
-            "- 包名：`%s`" % self.pkg,
-            "- 区服：%s" % (self.region or "（抓包期间没看到游戏接口，无法判定）"),
+            "- 区服：%s" % (names.caption(self.region) or "待确认，请核对目标账号"),
             "- 结束时间：%s" % _ts(),
             "- 请求总数：%d（游戏接口 %d，资源 %d，跳过噪音 %d）"
             % (self.stats["total"], self.stats["game"],
@@ -531,20 +528,16 @@ class FgoCapture:
         ]
         if self.chaldea_files:
             lines += ["## Chaldea 导入文件", "",
-                      "把下面这个文件（原样，别改）导入 Chaldea 即可：", ""]
-            lines += ["- `chaldea/%s`" % name for name in self.chaldea_files]
+                      "核对目标账号和区服，再将原始文件导入 Chaldea。", ""]
+            lines += ["- %s · `chaldea/%s`" % (names.caption(self.file_regions.get(name)) or "区服待确认", name)
+                      for name in self.chaldea_files]
             lines.append("")
         else:
             lines += ["## Chaldea 导入文件", "",
-                      "没抓到登录响应：抓包期间要**进游戏直到出现地球仪/公告页**。", ""]
-        if self.auth.get("authkey"):
-            lines += ["## 凭据（Chaldea 用）", "", "```json",
-                      json.dumps(cred, ensure_ascii=False, indent=2), "```", ""]
-        else:
-            lines += ["## 凭据", "",
-                      "未抓到 authkey：抓包期间要进过游戏（登录 / 抽卡 / 编队）。", ""]
+                      "未确认完整的游戏数据，请核对目标实例和连接状态。", ""]
+        lines += ["原始明细可能包含账号凭据，请勿分享。请以结果页的最终文件核验为准。", ""]
         lines += ["## 目录", "",
-                  "- `chaldea/toplogin_*.json` 直接导入 Chaldea 的文件",
+                  "- `chaldea/toplogin_*.json` 候选正文，请以结果页为准",
                   "- `game/` 游戏接口明细", "- `flows/` 其他请求",
                   "- `index.csv` 索引", "- `auth.json` 账号凭据（勿外传）", ""]
         try:
