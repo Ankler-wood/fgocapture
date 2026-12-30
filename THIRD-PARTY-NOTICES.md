@@ -49,7 +49,7 @@ urwid、ldap3、pydivert 是 LGPL。它们随 mitmproxy 一起被打了进去，
 **MIT License**，见仓库根目录 `LICENSE`。
 
 `FGOCapture.exe` 里的 FGO 抓包逻辑、区间判定、Chaldea 导入文件的提取规则均为本项目原创；
-mitmproxy 仅作为通用抓包引擎被调用，本项目未修改其源码。
+发行构建只在临时副本中移除 mitmproxy 未使用的示例密钥、关联参数和对应逻辑，保留正常证书验证。
 
 ## 声明
 
@@ -57,3 +57,25 @@ mitmproxy 仅作为通用抓包引擎被调用，本项目未修改其源码。
 - 本项目在 AI 辅助下开发（代码由 AI 生成，经人工设计流程、真机验证与反复修正）。
   MIT 许可覆盖本仓库中由作者整理和编辑的部分；如对 AI 生成内容的著作权归属有疑问，
   可以把它当作"无担保、可自由使用"的代码看待。
+
+## mitmproxy 12.3.1 · MIT
+
+Copyright (c) 2013, Aldo Cortesi. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

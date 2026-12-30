@@ -68,6 +68,8 @@ for _name in ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
     if _f.is_file():
         datas += [(str(_f), "adb")]
 
+datas.append(("probe_addon.py", "."))
+datas = [(f, dest) for f, dest in datas if not {"test","tests"}.intersection(_Path(dest).parts)]
 a = Analysis(
     ["capture.py"],
     pathex=["."],
@@ -76,9 +78,13 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib", "numpy", "pandas", "PIL", "pytest", "IPython"],
+    excludes=["matplotlib", "numpy", "pandas", "PIL", "pytest", "IPython"],
     noarchive=False,
 )
+import sys
+sys.path.insert(0,str(_Path.cwd()/"tools"))
+from release_filter import sanitize
+sanitize(a)
 pyz = PYZ(a.pure)
 
 # FGO_ONEDIR=1 时打「文件夹版」（启动快、便于排查），否则打单文件 exe

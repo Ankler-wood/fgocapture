@@ -37,7 +37,7 @@ def main() -> int:
         "env": {k: os.environ.get(k) for k in ("ADB", "ANDROID_HOME", "ANDROID_SDK_ROOT")},
     }
     try:
-        outer = tmp / "FGOCapture-v1.0.6 非默认目录"
+        outer = tmp / "FGOCapture-v1.0.7 非默认目录"
         inner = tmp / "AppData" / "Local" / "FGOCapture" / "app-123-deadbeef"
         outer.mkdir(parents=True)
         inner.mkdir(parents=True)

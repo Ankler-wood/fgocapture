@@ -1,6 +1,5 @@
 ﻿# 核对 FGOCapture.exe 是否被篡改（供拿到文件的人在 PowerShell 里跑）
-# 由 verify.bat 调用，也可以直接：
-#   powershell -ExecutionPolicy Bypass -File tools\verify.ps1
+# 使用本机已获授权的 PowerShell 脚本环境运行。
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'FGOCapture.exe'
@@ -38,7 +37,7 @@ if (Test-Path $list) {
 # 2) exe 内置载荷自校验
 Write-Host ''
 Write-Host '[2/3] exe 内置载荷自校验'
-& $exe --verify
+& $exe --verify | Out-Host
 if ($LASTEXITCODE -ne 0) { $bad = $true }
 
 # 3) Authenticode 签名
@@ -49,8 +48,7 @@ Write-Host "    状态: $($sig.Status)"
 if ($sig.SignerCertificate) {
     Write-Host "    签名者: $($sig.SignerCertificate.Subject)"
     Write-Host "    指纹  : $($sig.SignerCertificate.Thumbprint)"
-    $info = Join-Path $root 'FGOCapture.signature.txt'
-    if (Test-Path $info) { Write-Host '    （和 FGOCapture.signature.txt 里的指纹对比一下）' }
+    if ($sig.Status -eq 'HashMismatch' -or $sig.SignerCertificate.Thumbprint -ne '2F68AC2B254BD0B848D6F654F9129E0AD5516FE4') { $bad = $true }
 } else {
     Write-Host '    未签名（不影响使用，但只能靠上面的哈希判断是否被改过）'
 }
@@ -60,5 +58,5 @@ if ($bad) {
     Write-Host '[!] 校验失败：不要运行这个 exe，去找发给你的人重新要一份。' -ForegroundColor Red
     exit 1
 }
-Write-Host '校验通过。' -ForegroundColor Green
+Write-Host '请另行核对发行页公布的哈希和签名状态。' -ForegroundColor Green
 exit 0

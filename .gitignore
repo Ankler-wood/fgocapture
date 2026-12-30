@@ -24,6 +24,9 @@ FGOCapture.exe.sha256
 FGOCapture.signature.txt
 FGOCapture.cer
 使用说明.txt
+错误报告/
+logs/
+readme.txt
 
 # ---- 临时/系统 ----
 tmp/

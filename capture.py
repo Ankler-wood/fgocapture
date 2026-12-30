@@ -2,18 +2,10 @@
 # -*- coding: utf-8 -*-
 """capture.py —— FGO 三服多模拟器抓包编排器（Windows + 雷电/MuMu/夜神/BlueStacks）。
 
-它做四件事：
-  1. 找到 adb，枚举所有已连上的模拟器，读出各自装了哪个 FGO 包，自动判定是
-     华为渠道服 / 简中B服 / 日服；
-  2. 给每个模拟器把 mitmproxy 的根证书装进「系统证书」目录（bind mount 覆盖
-     /system/etc/security/cacerts，不需要可写 /system，重启后重跑即可）；
-  3. 每个模拟器分配一个独立代理端口，用 `adb reverse` 把流量导到本机对应
-     mitmdump 进程，因此三台模拟器的包互不混淆；
-  4. 按服务器分目录落盘（flows/、game/、index.csv、auth.json），Ctrl+C 退出时
-     自动还原代理设置并卸载证书。
+无参数进入检测窗口。实际启动前复查系统及权限，按实例检查代理、映射和还原结果。
 
 用法见 README.md，最常用：
-    run.bat                     # 打开三个模拟器后直接跑，开始抓包
+    run.bat                     # 列出计划，确认后才开始
     run.bat --list              # 只看设备识别结果，不动任何设置
     run.bat --duration 60       # 抓 60 秒后自动停
 """
@@ -30,12 +22,20 @@ import socket
 import subprocess
 import sys
 import time
+import instances
+import guidance as guide
+import diagnostics
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 FROZEN = bool(getattr(sys, "frozen", False))
+NO_WINDOW = getattr(subprocess,"CREATE_NO_WINDOW",0) if len(sys.argv)==1 or sys.argv[1:2]==["--mitmdump"] else 0
+CANDIDATE = "1.0.7"
+assert CANDIDATE==diagnostics.VERSION
+MIN_REVERSE_SDK = 21
 if FROZEN:
     # 打包成 exe 后：程序本体在解包目录，可写的 conf/out 放回「exe 所在目录」
     HERE = Path(os.environ.get("FGO_APP_BASE") or Path(sys.executable).resolve().parent)
@@ -120,7 +120,7 @@ LDPLAYER_DIRS = [r"C:\leidian\LDPlayer9", r"D:\leidian\LDPlayer9",
 # 各模拟器的 adb 端口（找不到设备时逐个握手）
 ADB_PORT_HINTS = [
     5555, 5557, 5559,            # 雷电 / BlueStacks 常规
-    16384, 16416, 16448, 16480,  # MuMu 12（每实例 +32）
+    16384, 16416, 16448, 16480, 16512,  # MuMu 实例提示，版本另读 SDK
     7555,                        # MuMu 6
     62001, 62025,                # 夜神
     21503,                       # MEmu
@@ -158,7 +158,7 @@ IGNORE_HOSTS = [
 
 def run(cmd: List[str], timeout: int = 30, env: Optional[dict] = None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",creationflags=NO_WINDOW,
                               errors="replace", timeout=timeout, env=env)
     except FileNotFoundError:
         return subprocess.CompletedProcess(cmd, 127, "", "not found")
@@ -491,10 +491,85 @@ class Device:
     proxy_mode: str = ""
     outdir: Path = Path(".")
     engine: Optional[subprocess.Popen] = None
+    sdk: int = 0
+    emulator: str = "未知"
+    existing_trust: bool = False
+    connection: str = "device"
+    issue: str = ""
+    previous_proxy: str = ""
+    binding: tuple = ()
+    number: str = ""
+    aliases: tuple = ()
+    choices: list = field(default_factory=list)
+    skipped: int = 0
+
+    @property
+    def instance(self):
+        return f"MuMu {self.number} 号" if self.number else self.emulator
+
+    @property
+    def counted(self):
+        return bool(self.serial and self.connection=="device")
+
+    def select_game(self, choice):
+        if choice not in self.choices:
+            raise RuntimeError("游戏渠道已变化，请重新检测。")
+        self.key,self.display,self.pkg=choice
 
     @property
     def title(self) -> str:
         return "%s / %s" % (self.display or "未识别", self.serial)
+
+
+def emulator_hint(props: str, packages: List[str]) -> str:
+    """Display hint only. Phone model, transport ports and product numbers are not SDKs."""
+    markers = props.lower()
+    mumu = ("mumu" in markers or "nemu" in markers
+            or any(p.startswith(("com.netease.nemu.", "com.mumu.launcher")) for p in packages))
+    ld = ("ldplayer" in markers or "leidian" in markers or "雷电" in markers
+          or any(p.startswith(("com.ldmnq.", "com.android.ld.")) for p in packages))
+    if mumu and ld:
+        return "冲突"
+    return "MuMu" if mumu else "雷电" if ld else "未知"
+
+
+def listener_hint(serial: str) -> str:
+    """Read the local endpoint owner, not a product guess based on a port range."""
+    m = re.fullmatch(r"(127\.0\.0\.1:|emulator-)([0-9]{1,5})", serial)
+    if not m or os.name != "nt":
+        return "未知"
+    port = int(m[2]) + int(m[1] == "emulator-")
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    rows = run([str(system/"netstat.exe"), "-ano", "-p", "tcp"], timeout=4)
+    pids = {p[-1] for p in map(str.split, rows.stdout.splitlines())
+            if len(p) == 5 and p[0] == "TCP" and p[2] == "0.0.0.0:0"
+            and p[1] in ("127.0.0.1:%d" % port, "0.0.0.0:%d" % port) and p[-1].isdigit()}
+    if rows.returncode or len(pids) != 1:
+        return "未知"
+    image = run([str(system/"WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile",
+                 "-NonInteractive", "-Command", "(Get-Process -Id %d).Path" % int(pids.pop())], timeout=4)
+    if image.returncode:
+        return "未知"
+    name = image.stdout.strip().lower().replace("\\", "/")
+    if name.endswith(("/mumuvmmheadless.exe", "/nemuheadless.exe", "/mumunxdevice.exe")):
+        return "MuMu"
+    if name.endswith(("/ldvboxheadless.exe", "/ld9boxheadless.exe")) or re.search(
+            r"/ldplayer\d*box/vboxnetnat\.exe$", name):
+        return "雷电"
+    return "未知"
+
+
+@dataclass
+class Assessment:
+    device: Device
+    status: str
+    reason: str
+    next_step: str
+    ready: bool = False
+
+    def identity(self):
+        d = self.device
+        return (d.serial,d.sdk,d.android,d.emulator,d.model,d.pkg,d.key,d.existing_trust,d.root,d.binding)
 
 
 class Adb:
@@ -506,6 +581,9 @@ class Adb:
 
     def devices(self) -> List[str]:
         proc = self("devices")
+        self.unavailable = {}
+        if proc.returncode or "List of devices" not in proc.stdout:
+            raise guide.Problem("服务异常","本机 ADB 服务未返回有效列表。","检查本机服务和模拟器状态，再重新检测。")
         serials = []
         for line in proc.stdout.splitlines():
             line = line.strip()
@@ -514,38 +592,43 @@ class Adb:
             parts = line.split()
             if len(parts) >= 2 and parts[1] == "device":
                 serials.append(parts[0])
-        # emulator-5554 与 127.0.0.1:5555 是同一台，优先用 emulator-XXXX
-        keep = list(serials)
-        for serial in serials:
-            if re.fullmatch(r"127\.0\.0\.1:(\d+)", serial):
-                port = int(serial.split(":")[1])
-                alias = "emulator-%d" % (port - 1)
-                if alias in serials:
-                    keep.remove(serial)
-        return keep
+            elif len(parts)>=2 and parts[1] in ("offline","unauthorized","authorizing","no","recovery","bootloader"):
+                self.unavailable[parts[0]]=parts[1]
+        if set(serials).intersection(self.unavailable):
+            raise RuntimeError("同一地址的连接状态冲突，请刷新。")
+        return list(dict.fromkeys(serials))
 
-    def connect(self, port: int) -> None:
-        self("connect", "127.0.0.1:%d" % port, timeout=4)
+    def connect(self, port: int) -> bool:
+        proc=self("connect", "127.0.0.1:%d" % port, timeout=4)
+        return "refused" in (proc.stdout+proc.stderr).lower() or "10061" in (proc.stdout+proc.stderr)
 
     def shell(self, serial: str, command: str, timeout: int = 30) -> str:
         proc = self("-s", serial, "shell", command, timeout=timeout)
         return (proc.stdout or "") + (proc.stderr or "")
 
     def root(self, serial: str) -> bool:
-        out = self.shell(serial, "id -u", timeout=10).strip()
-        if out.splitlines() and out.splitlines()[0].strip() == "0":
+        def uid():
+            return self("-s",serial,"shell","id -u",timeout=10)
+        probe=uid()
+        if probe.returncode or probe.stderr.strip():
+            raise guide.adb_problem(probe)
+        if probe.stdout.strip()=="0":
             return True
-        self("-s", serial, "root", timeout=15)
-        time.sleep(2.0)
+        result=self("-s", serial, "root", timeout=15)
+        if result.returncode or any(x in (result.stdout+result.stderr).lower()
+                                   for x in ("disabled","not enabled","denied","production builds","not allowed","refused","unauthorized","not supported","rejected","timeout","timed out")):
+            raise guide.root_problem(result)
+        time.sleep(2)
         for _ in range(6):
-            out = self.shell(serial, "id -u", timeout=10)
-            for line in out.splitlines():
-                if line.strip() == "0":
-                    return True
-            if "not found" in out:
-                return False
-            time.sleep(1.0)
-        return False
+            probe=uid()
+            if not probe.returncode and not probe.stderr.strip() and probe.stdout.strip()=="0":
+                return True
+            if probe.returncode==124:
+                raise guide.root_problem(probe)
+            time.sleep(1)
+        if probe.returncode or probe.stderr.strip():
+            raise guide.adb_problem(probe)
+        raise guide.root_problem(result)
 
 
 # ----------------------------------------------------------------- 主流程
@@ -553,10 +636,28 @@ class Adb:
 class Capture:
     def __init__(self, args):
         self.args = args
+        self.journal=diagnostics.Journal(HERE)
+        self.reported_failure=False
         self.adb = None
         self.devices: List[Device] = []
         self.procs: List[subprocess.Popen] = []
         self.flags: Dict[str, dict] = {}
+        self.cleanup_failed = False
+        self.records={}
+        self.verified=set()
+        self.file_errors={}
+        self.restore_errors={}
+        self.phase="启动复查"
+        self.current=None
+        self.send=None
+        self.cancel=None
+        self.started=False
+        self.touched=False
+        self.engine_uncertain=False
+        self.passive=False
+        self.refused=False
+        self.began=None
+        self.guarded_output=set()
         self._mitmdump: Optional[str] = None
         self.exported: set = set()
         self.ignore_patterns: List[str] = (
@@ -594,66 +695,143 @@ class Capture:
     def _adb(self) -> Adb:
         path = find_adb(self.args.adb)
         if not path:
-            print("[!] 没找到 adb.exe（模拟器自带的那个命令行工具）。三种解法，任选其一：")
-            print("    1) 最简单：打开模拟器安装目录，把 adb.exe 复制到本程序旁边，再运行；")
-            print("       （雷电一般在安装目录根下；MuMu 在 shell\\；夜神在 bin\\）")
-            print("    2) 指定路径：FGOCapture.exe --adb \"D:\\...\\adb.exe\"；")
-            print("    3) 先把模拟器启动起来再运行本程序（会从运行中的模拟器推断路径）。")
-            import socket as _s
-            with _s.socket() as _sock:
-                if _sock.connect_ex(("127.0.0.1", 5037)) == 0:
-                    print("    提示：检测到 adb 服务已在 5037 端口运行，说明 adb.exe 确实装了，")
-                    print("          只是没找到位置——用上面第 2 条指定一下最稳。")
-            sys.exit(2)
-        return Adb(path)
+            raise guide.Problem("客户端缺失","电脑上未找到所选 ADB 客户端。",guide.CLIENT)
+        adb=Adb(path)
+        try:
+            version=adb("version",timeout=5)
+        except OSError:
+            raise guide.Problem("客户端不可执行","电脑无法运行所选 ADB 程序。",guide.CLIENT) from None
+        if version.returncode or "Android Debug Bridge version" not in version.stdout:
+            raise guide.Problem("客户端异常","ADB 无法返回版本，文件可能损坏、缺少配套 DLL 或被占用。",guide.CLIENT)
+        adb.version=next((m[1] for line in version.stdout.splitlines()
+                        if (m:=re.match(r"Version ([0-9.]+)",line))),"可用")
+        return adb
 
-    # ------------------------------------------------------------- 发现
+    def _routes(self, selected):
+        online=self.adb.devices()
+        states=dict.fromkeys(online,"device")
+        states.update(getattr(self.adb,"unavailable",{}))
+        routes,blocked=instances.inventory(states,run)
+        if selected:
+            for serial in selected:
+                if serial in blocked:
+                    raise guide.Problem("地址冲突","该地址共享或无法核实归属。","请重新检测并选择独立实例。")
+                if serial not in online:
+                    if states.get(serial) in ("unauthorized","authorizing"):
+                        raise guide.Problem("等待授权","模拟器尚未授权 ADB。","核实自己的电脑和实例后处理授权。")
+                    raise guide.Problem("未连接","指定地址离线或暂时不可用。",guide.CONNECT)
+            routes=[r for r in routes if set(selected).intersection(r.aliases)]
+            if len(routes)!=len(selected):
+                raise RuntimeError("重复选择同一实例，请只保留一个地址。")
+        return states,routes,blocked
+
+    def _revalidate(self,targets):
+        if not any(instances.endpoint(d.serial) is not None for d in targets):
+            return
+        _,routes,_=self._routes([d.serial for d in targets])
+        if any(not any(d.serial in r.aliases and d.binding==r.binding for r in routes) for d in targets):
+            raise RuntimeError("实例进程或地址归属已变化，停止。请重新检测。")
+
     def discover(self) -> None:
+        self.devices.clear()
         adb = self.adb
         if self.args.launch:
             self._launch_instances()
 
         # 各家模拟器的 adb 端口不一样：先并行探一下哪些在监听，再逐个握手
-        for port in open_ports(ADB_PORT_HINTS):
-            adb.connect(port)
+        selected = self.args.serial
+        hints = ADB_PORT_HINTS if not selected else [
+            int(s.split(":")[1]) for s in selected if re.fullmatch(r"127\.0\.0\.1:\d{1,5}", s)
+            and int(s.split(":")[1]) in ADB_PORT_HINTS]
+        if self.passive or os.environ.get("FGO_ADB_CONNECTED_ONLY")=="1":
+            hints=[]
+        self.refused=False
+        for port in open_ports(hints) if hints else ():
+            self.refused=adb.connect(port) or self.refused
         time.sleep(0.8)
-        serials = adb.devices()
-
-        if not serials:
-            print("[!] 没有连接上的模拟器。检查：")
-            print("    1) 模拟器已启动；2) 已开启 root/adb 调试；")
-            print("    3) 端口不在默认列表时，用 --adb 指定模拟器自带的 adb.exe，")
-            print("       或先手动 `adb connect 127.0.0.1:<端口>` 再运行。")
-            return
-
-        for serial in serials:
-            device = Device(serial=serial)
-            props = adb.shell(
-                serial,
-                "getprop ro.product.model; getprop ro.build.version.release", timeout=10)
-            lines = [ln.strip() for ln in props.splitlines() if ln.strip()]
-            device.model = lines[0] if lines else "?"
-            device.android = lines[1] if len(lines) > 1 else "?"
-            pkgs = adb.shell(serial, "pm list packages", timeout=25)
-            device.packages = sorted({p.split(":", 1)[1] for p in pkgs.splitlines() if p.startswith("package:")})
-            device.root = adb.shell(serial, "id -u", timeout=10).strip().splitlines()[:1] == ["0"]
-            self._classify(device)
+        states,routes,blocked=self._routes(selected)
+        for route in routes:
+            serial=next((s for s in selected or () if s in route.aliases),route.serial)
+            device=Device(serial,connection=states[serial],binding=route.binding,
+                          number=route.number,aliases=route.aliases,skipped=len(blocked))
+            if device.connection=="device":
+                try:
+                    self._identify(device)
+                except guide.Problem as exc:
+                    device.issue=exc.details[1]
+                except Exception:
+                    device.issue="设备信息读取失败"
             self.devices.append(device)
+        if blocked:
+            print("[i] 已排除 %d 个共享或归属不明的地址，不作启动目标。" % len(blocked))
+            if not self.devices:
+                self.devices.append(Device("",issue="无法核实独立的本机实例，请核对多开管理器和 ADB 连接。",skipped=len(blocked)))
+        if not self.devices:
+            print("[!] "+("本机端口拒绝了调试连接，归属未确认。" if self.refused else "客户端可用，未发现设备，原因未确认。")+guide.CONNECT)
+        print("[发现] 在线 %d 台，排除 %d 个地址，%s" % (
+            sum(d.counted for d in self.devices),len(blocked)," / ".join(
+                "%s %s (%d)" % (d.instance,d.connection,len(d.aliases))
+                for d in self.devices if d.serial)),flush=True)
 
         override = self._parse_map(self.args.map)
         for device in self.devices:
-            if device.serial in override:
-                key = override[device.serial]
+            keys={override[s] for s in device.aliases if s in override}
+            if len(keys)>1:
+                raise RuntimeError("同一实例的渠道映射冲突。")
+            if device.connection!="device" or device.issue:
+                continue
+            only=(self.args.only or "").split(",")
+            matches=[x for x in device.choices if x[0] in (keys or only)]
+            if len(matches)==1:
+                device.select_game(matches[0])
+            elif keys and len(device.choices)>1:
+                raise RuntimeError("请指定该实例中唯一的已安装渠道。")
+            elif keys:
+                key = next(iter(keys))
                 display = display_for(key)
                 device.key, device.display = key, display
                 if not device.pkg:
                     device.pkg = next((n for k, _, names in PACKAGE_RULES if k == key
                                        for n in names), "")
-        # 手动映射也可能指定没装游戏的设备
-        for serial, key in override.items():
-            if not any(d.serial == serial for d in self.devices):
-                display = display_for(key)
-                self.devices.append(Device(serial=serial, key=key, display=display, model="手动映射"))
+        # --map changes labels only. Never fabricate an undiscovered device.
+
+    def _identify(self, device):
+        props = self._checked(device, "shell",
+            "getprop ro.product.model; getprop ro.build.version.release; "
+            "getprop ro.build.version.sdk; getprop ro.product.brand; "
+            "getprop ro.product.manufacturer; getprop ro.hardware")
+        lines = props.splitlines()
+        if len(lines) == 6:
+            device.model, device.android = lines[:2]
+            if re.fullmatch(r"[1-9][0-9]{0,2}", lines[2]):
+                device.sdk = int(lines[2])
+        pkgs = self._checked(device,"shell","pm list packages")
+        device.packages = sorted({p.split(":", 1)[1] for p in pkgs.splitlines() if p.startswith("package:")})
+        device.emulator = emulator_hint(props, device.packages)
+        owner = "MuMu" if device.number else listener_hint(device.serial)
+        if owner != "未知":
+            device.emulator = owner if device.emulator in ("未知", owner) else "冲突"
+        try:
+            uid=self._checked(device,"shell","id -u").strip()
+        except guide.Problem as exc:
+            if exc.details[0] in ("连接中断","等待授权"):
+                raise
+            uid=""
+        if not device.packages:
+            raise RuntimeError("设备信息不完整")
+        device.root=uid=="0"
+        self._classify(device)
+        choices={}
+        for pkg in device.packages:
+            if not any(t in pkg for t in ("fgo","fate","fateg","fgetw")):
+                continue
+            one=Device(device.serial,packages=[pkg])
+            self._classify(one)
+            if one.key and one.key!="unknown":
+                choices.setdefault(one.key,(one.key,one.display,pkg))
+        if device.key in choices:
+            choices[device.key]=(device.key,device.display,device.pkg)
+        device.choices=list(choices.values())
 
     def _classify(self, device: Device) -> None:
         # 1) 已知包名
@@ -725,7 +903,8 @@ class Capture:
             base = base / datetime.now().strftime("%Y%m%d-%H%M%S")
         self.run_dir = base
 
-        chosen = [d for d in self.devices if d.key and (not self.args.only or d.key in self.args.only.split(","))]
+        chosen = [d for d in self.devices if d.key and (not self.args.only or d.key in self.args.only.split(","))
+                  and (not self.args.serial or d.serial in self.args.serial)]
         chosen.sort(key=lambda d: ("huawei", "bilibili", "jp").index(d.key) if d.key in ("huawei", "bilibili", "jp") else 9)
         self.devices = chosen
         port = self.args.port_base
@@ -745,9 +924,15 @@ class Capture:
         for device in self.devices:
             print("%-18s %-10s %-7s %-6s %-12s %s" % (
                 device.serial, device.model[:10], device.android or "?",
-                "已是" if device.root else "需提权", device.display or "未识别",
+                  "已是" if device.root else "未确认", device.display or "未识别",
                 device.pkg or "-"))
-        unknown = [d for d in self.devices if not d.key]
+            state={"unauthorized":"待授权，请核对本机授权提示","authorizing":"正在等待授权","offline":"离线，请检查模拟器端调试连接"}.get(device.connection,device.connection)
+            print("  %s，实际 SDK %s，连接 %s，入口 %d %s" % (device.instance, device.sdk or "未知",
+                  state,len(device.aliases),device.issue))
+            if len(device.choices)>1:
+                print("  可选渠道 --only "+",".join(t[0] for t in device.choices))
+        print("在线实例 %d 台" % sum(d.counted for d in self.devices))
+        unknown = [d for d in self.devices if d.counted and not d.key]
         if unknown:
             print("\n[i] %d 台没识别到 FGO，可用 --map %s=jp|bilibili|huawei 手动指定"
                   % (len(unknown), unknown[0].serial))
@@ -761,8 +946,9 @@ class Capture:
             return cert
         port = free_port(8899)
         proc = subprocess.Popen(
-            self.engine_base() + ["-q", "--set", "confdir=%s" % CONFDIR, "-p", str(port)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            self.engine_base() + ["-q", "--listen-host", "127.0.0.1",
+                                  "--set", "confdir=%s" % CONFDIR, "-p", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,creationflags=NO_WINDOW,
             env=self._env(FGO_OUTDIR=str(HERE / "conf" / "_init"), FGO_LABEL="_init"),
         )
         try:
@@ -795,9 +981,13 @@ class Capture:
 
     def _ca_mounted(self, device: Device) -> bool:
         """bind mount 的源路径在 /proc/mounts 里看不到，只能看 mountinfo 的第 4 字段。"""
-        out = self.adb.shell(device.serial,
-                             "grep -c '%s' /proc/self/mountinfo" % CA_DIR_REMOTE.strip("/"))
-        return out.strip().splitlines()[:1] == ["1"] or (out.strip().isdigit() and int(out.strip()) > 0)
+        proc = self.adb("-s", device.serial, "shell",
+                        "grep -c '%s' /proc/self/mountinfo" % CA_DIR_REMOTE.strip("/"), timeout=6)
+        count = proc.stdout.strip()
+        if (not count.isdigit() or proc.stderr.strip()
+                or proc.returncode != (1 if count == "0" else 0)):
+            raise RuntimeError("无法确认已有挂载")
+        return int(count) > 0
 
     def install_ca(self, device: Device, cert: Path, cert_hash: str) -> bool:
         remote = "%s/%s.0" % (CA_DIR_REMOTE, cert_hash)
@@ -815,7 +1005,7 @@ class Capture:
             self.adb.shell(device.serial, "mkdir -p %s" % CA_DIR_REMOTE)
             push = self.adb("-s", device.serial, "push", str(cert), remote, timeout=30)
         if push.returncode != 0:
-            print("[!] %s 推送证书失败：%s" % (device.serial, push.stderr.strip()[:120]))
+            print("[!] %s 推送证书失败" % device.display)
             return False
         self.adb.shell(device.serial, "chmod 755 %s; chmod 644 %s/*" % (CA_DIR_REMOTE, CA_DIR_REMOTE))
         self.adb.shell(device.serial,
@@ -825,49 +1015,263 @@ class Capture:
                            "mount -o bind %s /system/etc/security/cacerts" % CA_DIR_REMOTE)
         check = self.adb.shell(device.serial,
                                "ls /system/etc/security/cacerts/%s.0 2>/dev/null" % cert_hash).strip()
-        return bool(check)
+        return check == "/system/etc/security/cacerts/%s.0" % cert_hash
 
     # ------------------------------------------------------------- 代理
-    def setup_proxy(self, device: Device) -> bool:
-        port = device.port
-        reverse = self.adb("-s", device.serial, "reverse", "tcp:%d" % port, "tcp:%d" % port, timeout=20)
-        if reverse.returncode == 0:
-            device.proxy_mode = "reverse"
-            host = "127.0.0.1"
+    def _ca_identity(self, d):
+        """Validate only this runtime's existing CA pair. Never generate it here."""
+        from datetime import timezone
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        cert = CONFDIR / "mitmproxy-ca-cert.pem"
+        pair = CONFDIR / "mitmproxy-ca.pem"
+        if not cert.is_file():
+            raise RuntimeError("CA_MISSING 当前运行目录 conf 缺少公开 CA，未生成、未安装。")
+        try:
+            ca, = x509.load_pem_x509_certificates(cert.read_bytes())
+            if not ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+                raise ValueError()
+            if not ca.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
+                raise ValueError()
+            fp = ca.fingerprint(hashes.SHA256())
+        except Exception:
+            raise RuntimeError("CA_INVALID 无法确认有效的签发 CA。") from None
+        print("[i] CA SHA256", fp.hex(), "UTC", ca.not_valid_before_utc, ca.not_valid_after_utc)
+        stamp = self._checked(d,"shell","date +%s").strip()
+        if not re.fullmatch("[0-9]{9,11}", stamp) or not all(
+                ca.not_valid_before_utc <= t < ca.not_valid_after_utc for t in
+                (datetime.now(timezone.utc), datetime.fromtimestamp(int(stamp), timezone.utc))):
+            raise RuntimeError("CA_TIME 请核对电脑和实例时间及 CA 有效期。")
+        if not pair.is_file():
+            raise RuntimeError("CA_PAIR_MISSING 当前运行目录缺少配套的引擎配置。")
+        try:
+            raw = pair.read_bytes()
+            engine_ca = x509.load_pem_x509_certificates(raw)[0]
+            key = serialization.load_pem_private_key(raw, password=None)
+            if engine_ca.fingerprint(hashes.SHA256()) != fp or key.public_key() != ca.public_key():
+                raise ValueError()
+        except Exception:
+            raise RuntimeError("CA_PAIR_INVALID 公开 CA 和本地引擎配置不匹配或无法读取。") from None
+        # Android's subject_hash_old file index uses the first four bytes LE.
+        # Only the full DER SHA-256 below is used for certificate identity.
+        slot = hashlib.md5(ca.subject.public_bytes(), usedforsecurity=False).digest()[:4][::-1].hex()
+        return slot, fp
+
+    def _check_platform(self, d):
+        d.existing_trust = False
+        if d.sdk < MIN_REVERSE_SDK:
+            raise RuntimeError("实际 SDK 未知或不支持反向映射，未切换代理")
+        # A modern Conscrypt store may take precedence over the legacy directory.
+        # Only accept a pre-existing byte match. Do not install or change trust here.
+        store = "/apex/com.android.conscrypt/cacerts"
+        probe = self._checked(d, "shell",
+            "if [ -d %s ]; then echo apex; else echo legacy; fi" % store).strip()
+        if probe == "legacy" and d.sdk < 34:
+            return
+        if probe != "apex":
+            raise RuntimeError("CA_STORE 未确认 Conscrypt 系统证书目录，已停止。")
+        slot, fp = self._ca_identity(d)
+        # Only read indexed public roots. Check contiguous suffixes starting at .0.
+        reply = self._checked(d, "shell",
+            "i=0; while true; do f=%s/%s.$i; "
+            '[ -f "$f" ] || break; cat "$f" || exit 1; echo; echo END_SLOT; i=$((i+1)); done' % (store, slot))
+        import ssl
+        anchors = [m.group() for entry in reply.split("\nEND_SLOT\n")
+                   if (m := re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", entry, re.S))]
+        try:
+            matched = any(hashlib.sha256(ssl.PEM_cert_to_DER_cert(p)).digest() == fp for p in anchors)
+        except Exception:
+            raise RuntimeError("CA_STORE 系统公开证书无法解析。") from None
+        if not matched:
+            raise RuntimeError("CA_NOT_FOUND 未在 Conscrypt 对应位置确认同一公开根，已停止。用户证书不能证明应用信任。")
+        d.existing_trust = True
+        print("[i] SDK %d 系统目录公开证书匹配，启用状态和应用信任仍未验证" % d.sdk)
+
+    def _checked(self, d, *args):
+        proc = self.adb("-s", d.serial, *args, timeout=6)
+        # Never log settings, probe replies or adb stderr.
+        if proc.returncode or proc.stderr.strip():
+            raise guide.adb_problem(proc)
+        return proc.stdout
+
+    def _setting(self, d, key):
+        lines = self._checked(d, "shell", "settings get global " + key).splitlines()
+        if len(lines) != 1:
+            raise RuntimeError("代理配置无法确认")
+        return lines[0]
+
+    _PROXY_KEYS = ("global_http_proxy_host", "global_http_proxy_port",
+                   "global_http_proxy_exclusion_list", "global_proxy_pac_url", "http_proxy")
+
+    def _proxy_fields(self,d):
+        return tuple(self._setting(d, key) for key in self._PROXY_KEYS)
+
+    def _proxy_state(self, d, fields=None):
+        # AOSP also stores the effective global proxy in separate fields.
+        host, port, excl, pac, raw = fields if fields is not None else self._proxy_fields(d)
+        empty = ("", "null")
+        if excl in empty and pac in empty:
+            if host in empty and port in (*empty, "0"):
+                return raw, "none"
+            if host == "127.0.0.1" and port == str(d.port):
+                return raw, "ours"
+        return raw, "other"
+
+    def _idle_proxy(self, d):
+        raw, split = self._proxy_state(d)
+        if raw not in ("null", "", ":0") or split != "none":
+            raise RuntimeError("已有代理、PAC 或配置不明，保留原设置并停止")
+        return raw
+
+    def _route(self, d):
+        src = "tcp:%d" % d.port
+        rows = self._checked(d, "reverse", "--list").splitlines()
+        return [p[-1] for p in map(str.split, rows) if len(p) >= 2 and p[-2] == src]
+
+    def _listening(self, d):
+        # A frozen engine owns its socket directly. A venv launcher can spawn Python.
+        exe = Path(os.environ["SystemRoot"]) / "System32" / "netstat.exe"
+        proc = run([str(exe), "-ano", "-p", "tcp"], timeout=3)
+        if proc.returncode:
+            raise RuntimeError("无法确认本机监听")
+        addr = "127.0.0.1:%d" % d.port
+        return any(len(p) == 5 and p[:3] == ["TCP", addr, "0.0.0.0:0"]
+                   and (not FROZEN or p[4] == str(d.engine.pid))
+                   for p in map(str.split, proc.stdout.splitlines()))
+
+    def _prepare_route(self, d):
+        for _ in range(40):
+            if d.engine.poll() is not None:
+                raise RuntimeError("引擎启动失败")
+            if self._listening(d):
+                break
+            time.sleep(0.25)
         else:
-            device.proxy_mode = "gateway"
-            route = self.adb.shell(device.serial, "ip route 2>/dev/null | grep default", timeout=10)
-            match = re.search(r"via (\d+\.\d+\.\d+\.\d+)", route)
-            host = match.group(1) if match else "10.0.2.2"
-        self.adb.shell(device.serial, "settings put global http_proxy %s:%d" % (host, port))
-        self.flags[device.serial] = {"proxy": "%s:%d" % (host, port), "port": port}
-        return True
+            raise RuntimeError("引擎监听超时或端口归属不符")
+        src = "tcp:%d" % d.port
+        if self._route(d):
+            raise RuntimeError("已有反向映射，保留原映射")
+        try:
+            self._checked(d, "reverse", "--no-rebind", src, src)
+        except (Exception, KeyboardInterrupt):
+            print("[!] %s 映射建立未确认，未接管该端口" % d.display)
+            raise
+        self.flags[d.serial]["reverse"] = True
+        if self._route(d) != [src]:
+            raise RuntimeError("反向映射回读失败")
+        # A TCP connect to adbd alone can succeed with no engine behind it.
+        # This intentionally incomplete request has no upstream or valid HTTP flow.
+        token = os.urandom(16).hex()
+        # MuMu SDK 32 reverse drops the reply on immediate stdin EOF.
+        reply = self._checked(d, "shell",
+            r"(printf 'GET /%s\r\n\r\n'; sleep 1) | toybox nc -w 2 -W 2 127.0.0.1 %d" % (token, d.port))
+        if not (reply.startswith("HTTP/1.1 400 ") and "\nServer: mitmproxy " in reply
+                and token in reply and d.engine.poll() is None):
+            raise RuntimeError("设备到本机引擎的回环检查失败")
+        d.proxy_mode = "reverse"
+
+    def setup_proxy(self, device: Device) -> bool:
+        state = self.flags[device.serial]
+        old = self._proxy_fields(device)
+        if self._proxy_state(device, old) != (state["old"], "none"):
+            raise RuntimeError("启动期间代理已变化")
+        state["fields"] = old
+        self._check_route(device)
+        proxy = "127.0.0.1:%d" % device.port
+        state["proxy"] = proxy  # The write can succeed even when adb times out.
+        self._checked(device, "shell", "settings put global http_proxy " + proxy)
+        for _ in range(6):
+            raw, split = self._proxy_state(device)
+            if raw != proxy or split == "other":
+                raise RuntimeError("代理回读失败或已发生外部变更")
+            if split == "ours":
+                self._check_route(device)
+                return True
+            time.sleep(.2)
+        raise RuntimeError("仅旧字段写入，未确认系统代理生效，正在还原")
+
+    def _check_route(self, d):
+        if d.engine.poll() is not None or self._route(d) != ["tcp:%d" % d.port]:
+            raise RuntimeError("引擎退出或反向映射丢失")
+
+    def _restore_proxy(self, d, state):
+        original = state["fields"]
+        current = self._proxy_fields(d)
+        raw, split = self._proxy_state(d, current)
+        if current == original:
+            return
+        if raw != state["proxy"] or split == "other":
+            raise RuntimeError("代理已变化，保留当前值")
+        # An empty/deleted legacy setting alone may not notify ProxyTracker to clear.
+        self._checked(d, "shell", "settings put global http_proxy :0")
+        for _ in range(5):
+            raw, split = self._proxy_state(d)
+            if raw != ":0" or split == "other":
+                raise RuntimeError("还原期间代理已变化")
+            if split == "none":
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError("全局代理未解除")
+        # ProxyTracker clears split fields to empty strings and 0 even when absent
+        # originally. Restore only inactive values. Never interpolate device output.
+        expected = self._proxy_fields(d)
+        if self._proxy_state(d, expected) != (":0", "none"):
+            raise RuntimeError("解除代理后配置已变化")
+        for i,key in enumerate(self._PROXY_KEYS):
+            if expected[i] == original[i]:
+                continue
+            if self._proxy_fields(d) != expected:
+                raise RuntimeError("还原期间检测到第三方变更")
+            safe = {"null": "delete global "+key, "": "put global "+key+" ''"}
+            if key == "global_http_proxy_port":
+                safe["0"] = "put global global_http_proxy_port 0"
+            if original[i] not in safe:
+                raise RuntimeError("原配置不属于可还原的空值")
+            self._checked(d, "shell", "settings "+safe[original[i]])
+            expected = expected[:i] + (original[i],) + expected[i+1:]
+        if self._proxy_fields(d) != original:
+            raise RuntimeError("五项代理设置未完整还原")
 
     def restore(self, device: Device, unmount_ca: bool = True) -> None:
-        try:
-            self.adb.shell(device.serial, "settings put global http_proxy :0", timeout=15)
-        except Exception:
-            pass
-        try:
-            self.adb("-s", device.serial, "reverse", "--remove", "tcp:%d" % device.port, timeout=10)
-        except Exception:
-            pass
-        if unmount_ca:
+        state = self.flags.pop(device.serial, {})
+        if "proxy" in state:
             try:
-                # 历史运行可能叠了多层 bind mount，逐个卸干净
-                for _ in range(10):
-                    if not self._ca_mounted(device):
-                        break
-                    self.adb.shell(device.serial,
-                                   "umount /system/etc/security/cacerts", timeout=20)
-                if self._ca_mounted(device):  # 还有就懒卸载
-                    self.adb.shell(device.serial,
-                                   "umount -l /system/etc/security/cacerts 2>/dev/null", timeout=20)
+                self._restore_proxy(device, state)
+            except (Exception, KeyboardInterrupt):
+                self.cleanup_failed = True
+                self.restore_errors.setdefault(device.serial,[]).append("代理")
+                print("[!] %s 代理未确认还原，请核对原配置" % device.display)
+        if state.get("reverse"):
+            try:
+                src = "tcp:%d" % device.port
+                route = self._route(device)
+                if route == [src]:
+                    self._checked(device, "reverse", "--remove", src)
+                    if self._route(device):
+                        raise RuntimeError()
+                elif route:
+                    raise RuntimeError()
+            except (Exception, KeyboardInterrupt):
+                self.cleanup_failed = True
+                self.restore_errors.setdefault(device.serial,[]).append("映射")
+                print("[!] %s 映射已变化或清理未确认" % device.display)
+        if unmount_ca and state.get("ca"):
+            try:
                 if self._ca_mounted(device):
-                    print("    [!] %s 的系统证书还挂着，重启模拟器或跑 --clean 再卸"
-                          % device.serial)
-            except Exception:
-                pass
+                    self._checked(device, "shell", "umount /system/etc/security/cacerts")
+                if self._ca_mounted(device):
+                    raise RuntimeError()
+            except (Exception, KeyboardInterrupt):
+                self.cleanup_failed = True
+                self.restore_errors.setdefault(device.serial,[]).append("临时挂载")
+                print("[!] %s 挂载清理未确认" % device.display)
+        failed=self.restore_errors.get(device.serial,())
+        for checked,name,ok,err in (("proxy" in state,"代理","PROXY","END01"),
+                (state.get("reverse"),"映射","ROUTE","END02"),
+                (unmount_ca and state.get("ca"),"临时挂载","MOUNT","END03")):
+            if checked:
+                self.journal.add(err if name in failed else ok,"收尾",device)
 
     # ------------------------------------------------------------- 引擎
     def stop_game(self, device: Device) -> None:
@@ -881,7 +1285,9 @@ class Capture:
         pid = self.adb.shell(device.serial, "pidof %s" % device.pkg, timeout=10).strip()
         if not pid:
             return
-        self.adb.shell(device.serial, "am force-stop %s" % device.pkg, timeout=15)
+        if not re.fullmatch(r"\d+(?:\s+\d+)*",pid):
+            raise guide.Problem("进程未确认","无法读取游戏进程状态。",guide.CONNECT)
+        self._checked(device,"shell", "am force-stop %s" % device.pkg)
         print("    %s 发现游戏还在运行（pid %s），已结束旧进程——请重新打开游戏"
               % (device.display, pid.split()[0]))
 
@@ -900,7 +1306,7 @@ class Capture:
             FGO_PKG=device.pkg, FGO_PORT=device.port,
             FGO_DUMP_FLOW="1" if self.args.flow_dump else "0",
         )
-        cmd = self.engine_base() + ["-q",
+        cmd = self.engine_base() + ["-q", "--listen-host", "127.0.0.1",
                "--set", "confdir=%s" % CONFDIR,
                # 账号全量数据响应很大（简中服 ac.php 10MB、日服 login/top 5.6MB）。
                # 注意 0 在 mitmproxy 里等于「全都 stream」，那样插件拿不到 body，
@@ -911,49 +1317,91 @@ class Capture:
                "--set", "flow_detail=0",
                "-p", str(device.port),
                "-s", str(ADDON)]
-        proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+        with log:
+            proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env,creationflags=NO_WINDOW)
         device.engine = proc
         self.procs.append(proc)
         print("[+] %s 引擎已启动：%s -> %s" % (device.display, device.serial, device.outdir))
 
-    # ------------------------------------------------------------- 状态
-    def all_exported(self) -> bool:
-        """所有目标服都已经拿到 Chaldea 导入文件。"""
-        if not self.devices:
-            return False
-        for device in self.devices:
-            status_file = device.outdir / "status.json"
-            if not status_file.exists():
-                return False
+    def network_test(self):
+        """Explicit loopback device. This diagnostic never switches the system proxy."""
+        import signal
+        import tempfile
+        selected = self.args.serial or []
+        if (len(selected) != 1 or not re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}|emulator-[0-9]{1,5}", selected[0])
+                or self.args.launch or self.args.clean or self.args.start or self.args.list or self.args.dry_run
+                or not 1024 <= self.args.port_base <= 65535 or not 0 <= self.args.duration <= 60):
+            print("测试必须明确指定单个本机实例及有效端口，不能混用其他模式")
+            return 2
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, signal.default_int_handler)
+        self.adb = self._adb()
+        _,routes,_=self._routes(selected)
+        d = Device(serial=selected[0], port=self.args.port_base, display="HTTP test",binding=routes[0].binding)
+        self.devices = [d]
+        old = self._idle_proxy(d)
+        if self._route(d):
+            raise RuntimeError("测试端口已有映射")
+        self.flags[d.serial] = {"old": old}
+        token = os.urandom(16).hex()
+        rc = 0
+        with tempfile.TemporaryDirectory(prefix="probe-", dir=HERE) as tmp:
+            cmd = self.engine_base() + ["-q", "--listen-host", "127.0.0.1", "-p", str(d.port),
+                "--set", "confdir=" + tmp, "--set", "connection_strategy=lazy",
+                "--set", "flow_detail=0", "-s", str(RES_DIR / "probe_addon.py")]
             try:
-                data = json.loads(status_file.read_text(encoding="utf-8"))
-            except Exception:
-                return False
-            if not data.get("has_chaldea"):
-                return False
-        return True
+                d.engine = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=self._env(FGO_TEST_TOKEN=token, FGO_TEST_WEB=int(self.args.test_web)))
+                self.procs.append(d.engine)
+                self._prepare_route(d)
+                print("PROBE route ready", flush=True)
+                reply = self._checked(d, "shell",
+                    r"(printf 'GET http://fgocapture.invalid/%s HTTP/1.1\r\nHost: fgocapture.invalid\r\nConnection: close\r\n\r\n'; sleep 1) | toybox nc -w 2 -W 3 127.0.0.1 %d" % (token, d.port))
+                if not (reply.startswith("HTTP/1.1 204 ") and "X-Probe: " + token in reply):
+                    raise RuntimeError("测试响应不匹配")
+                print("PROBE captured synthetic HTTP 204", flush=True)
+                if self.args.test_web:
+                    cmd = (r"(printf 'HEAD http://www.msftconnecttest.com/connecttest.txt HTTP/1.1\r\n"
+                           r"Host: www.msftconnecttest.com\r\nX-Test: %s\r\nConnection: close\r\n\r\n'; "
+                           r"sleep 3) | toybox nc -w 2 -W 4 127.0.0.1 %d" % (token, d.port))
+                    web = self._checked(d, "shell", cmd)
+                    if not (web.startswith("HTTP/1.1 200 ") and "X-Probe: "+token in web):
+                        raise RuntimeError("受控联网检查未收到匹配的 HTTP 200")
+                    print("PROBE forwarded HTTP HEAD 200", flush=True)
+                for _ in range(self.args.duration):
+                    self._check_route(d)
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                print("PROBE interrupted", flush=True)
+                rc = 130
+            finally:
+                self.shutdown(False)
+        return 1 if self.cleanup_failed else rc
 
-    def monitor_once(self) -> List[str]:
-        lines = []
-        for device in self.devices:
-            status_file = device.outdir / "status.json"
-            if not status_file.exists():
-                lines.append("  %-10s 等待第一条流量……" % device.display)
+    # ------------------------------------------------------------- 状态
+    def _prepare_output(self,targets):
+        self.step(None,"输出检查")
+        guide.reserve(self.run_dir)
+        guide.reserve(self.run_dir/"导入文件")
+        for d in targets:
+            self.step(d,"输出检查")
+            if Path(d.display).name!=d.display or d.display in ("",".",".."):
+                raise guide.Problem("路径异常","输出名称无效。","请核对渠道映射后重试。")
+            guide.reserve(d.outdir)
+            self.guarded_output.add(d.serial)
+
+    def all_exported(self):
+        return bool(self.devices) and all(d.serial in self.exported for d in self.devices)
+
+    def monitor_once(self):
+        lines=[]
+        for d in self.devices:
+            if d.serial in self.exported or d.serial in self.file_errors:
                 continue
-            try:
-                data = json.loads(status_file.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if device.engine is not None and device.engine.poll() is not None:
-                lines.append("  %-10s [!] 引擎已退出，看 %s" % (device.display, self.run_dir / "_engines.log"))
-                continue
-            mark = "★导入文件已生成" if data.get("has_chaldea") else (
-                "authkey ✓" if data.get("has_authkey") else "尚未抓到登录")
-            region = data.get("region") or ""
-            uid = (" uid=%s" % data["uid"]) if data.get("uid") else ""
-            lines.append("  %-10s %-10s 游戏接口 %-4d 其他 %-4d 资源 %-4d %s%s"
-                         % (device.display, region, data.get("game", 0),
-                            data.get("total", 0), data.get("asset", 0), mark, uid))
+            if self.began is not None and time.monotonic()-self.began>=60:
+                self.note(d,"仍在等待","已等待至少 60 秒，尚未确认目标文件。",
+                          "核对实例和渠道，确认游戏已进入公告页。可继续等，或停止并检查网络。")
+                lines.append(d.display+" 仍在等待目标文件")
         return lines
 
     # ------------------------------------------------------------- 引擎配置
@@ -969,67 +1417,59 @@ class Capture:
             json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     # ------------------------------------------------------------- 导出
-    def _label_for(self, device: Device) -> str:
-        region = ""
-        try:
-            status = json.loads((device.outdir / "status.json").read_text(encoding="utf-8"))
-            region = (status.get("region") or "").strip()
-        except Exception:
-            pass
-        if not region:
-            return device.display
-        suffix = region.replace("简中服-", "")
-        # 已经能对上的就不重复（华为渠道服 + 渠道服 -> 华为渠道服）
-        if suffix and suffix in device.display:
-            return device.display
-        return "%s_%s" % (device.display, suffix) if suffix else device.display
+    def _label_for(self,device):
+        suffix=guide.status(device.outdir)[1].replace("简中服-","")
+        return device.display if suffix in device.display else device.display+"_"+suffix
 
-    def export_ready(self) -> List[tuple]:
-        """抓到哪个服就立刻把它复制进「导入文件/」。
-
-        不等到退出才汇总 —— 这样即使只抓完一个、或者直接关窗口/进程被杀，
-        已经抓到的文件也不会丢。
-        """
-        exports = self.run_dir / "导入文件"
-        newly: List[tuple] = []
-        for device in self.devices:
-            if device.serial in self.exported:
+    def export_ready(self):
+        newly=[]
+        for d in self.devices:
+            if d.serial in self.exported or d.serial not in self.guarded_output:
                 continue
-            outdir = getattr(device, "outdir", None)
-            if not outdir or not outdir.exists():
-                continue
-            folder = outdir / "chaldea"
-            if not folder.exists():
-                continue
-            files = [p for p in folder.glob("toplogin_*.json")
-                     if not p.name.endswith(".decoded.json")]
-            if not files:
-                continue
-            # 取最大的那份：账号数据越全文件越大，避免拿到增量/半截响应
-            newest = max(files, key=lambda p: p.stat().st_size)
-            label = self._label_for(device)
-            exports.mkdir(parents=True, exist_ok=True)
-            dest = exports / ("%s_toplogin.json" % label)
             try:
-                shutil.copyfile(newest, dest)
-            except Exception:
-                continue
-            self.exported.add(device.serial)
-            newly.append((label, dest, newest.stat().st_size))
+                files=sorted((p for p in (d.outdir/"chaldea").glob("toplogin_*.json")
+                             if not p.name.endswith(".decoded.json") and not p.is_symlink()),
+                             key=lambda p:p.stat().st_size,reverse=True)
+                if not files:
+                    if guide.status(d.outdir)[0]:
+                        raise guide.Problem("文件待核验","已收到生成标记，尚未找到原始文件。","等待写入完成，若持续无文件请检查磁盘和目录权限。")
+                    continue
+                label=self._label_for(d)
+                dest=self.run_dir/"导入文件"/(label+"_toplogin.json")
+                checksum,size=guide.publish(files[0],dest)
+                self.records[d.serial]=(label,dest,checksum,guide.status(d.outdir)[1])
+                self.exported.add(d.serial)
+                self.file_errors.pop(d.serial,None)
+                newly.append((label,dest,size))
+                self.note(d,"已生成","本次文件已写入，等待其余实例或收尾。","请勿外传文件。")
+            except (OSError,guide.Problem) as exc:
+                detail=guide.explain(exc,"保存文件")
+                if self.file_errors.get(d.serial)!=detail:
+                    self.file_errors[d.serial]=detail
+                    self.note(d,*detail)
         if newly:
             self._write_exports_readme()
         return newly
 
-    def _exported_entries(self) -> List[tuple]:
-        exports = self.run_dir / "导入文件"
-        entries: List[tuple] = []
-        for device in self.devices:
-            if device.serial not in self.exported:
+    def _exported_entries(self):
+        return [(label,dest) for k,(label,dest,_,_) in self.records.items() if k in self.exported]
+
+    def verify_outputs(self):
+        for d in self.devices:
+            if d.serial not in self.records:
                 continue
-            dest = exports / ("%s_toplogin.json" % self._label_for(device))
-            if dest.exists():
-                entries.append((self._label_for(device), dest))
-        return entries
+            _,dest,expected,_=self.records[d.serial]
+            try:
+                valid=guide.digest(dest)==expected
+            except OSError:
+                valid=False
+            if valid:
+                self.verified.add(d.serial)
+            else:
+                self.verified.discard(d.serial)
+                self.exported.discard(d.serial)
+                self.file_errors[d.serial]=("文件已变化","收尾时无法确认导出文件完整。","保留明细，勿导入此文件。核对目录权限后重新检测。")
+                self.note(d,*self.file_errors[d.serial])
 
     def _write_exports_readme(self) -> None:
         exports = self.run_dir / "导入文件"
@@ -1049,6 +1489,7 @@ class Capture:
     def export_chaldea(self) -> List[tuple]:
         """收尾时再扫一遍（幂等），返回所有已导出的文件。"""
         self.export_ready()
+        self.verify_outputs()
         self._write_exports_readme()
         return self._exported_entries()
 
@@ -1082,31 +1523,43 @@ class Capture:
         ]
         (run_dir / "README.txt").write_text("\n".join(lines), encoding="utf-8")
 
-    def shutdown(self) -> None:
-        print("\n[i] 收尾：还原代理 / 卸载证书 / 停止引擎")
+    def shutdown(self, started=True) -> None:
+        self.journal.add("CLEAN","收尾")
+        print("\n[i] 收尾：核对本次变更，停止引擎")
+        if self.send:
+            self.send(("cleanup","正在恢复配置并核对文件，请稍候。"))
         for device in self.devices:
             if device.serial in self.flags:
                 self.restore(device, unmount_ca=not self.args.keep_ca)
-                print("    %s 已还原" % device.serial)
-        for device in self.devices:
-            if device.engine and device.engine.poll() is None:
-                device.engine.terminate()
         for proc in self.procs:
             try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        self.write_run_readme()
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                self.cleanup_failed = True
+                self.engine_uncertain=True
+                self.journal.add("END04","收尾")
+                print("[!] 引擎退出未确认")
+        if not started:
+            return
         found = self.export_chaldea()
+        self.write_run_readme()
         if found:
             print("\n[★] Chaldea 导入文件：")
             for display, dest in found:
                 print("    %-10s %s" % (display, dest))
         else:
-            print("\n[!] 没抓到登录响应，没有生成导入文件。进游戏直到出现地球仪/公告页再抓一次。")
+            print("\n[!] 本次没有确认完整的导入文件。请核对渠道、目录空间和连接状态。")
 
         if not self.args.keep_all:
             self.cleanup_run()
+        if self.file_errors:
+            self.cleanup_failed=True
 
     def cleanup_run(self) -> None:
         """只留导入文件：把本次导出了的服目录整个删掉（flows/game/index/auth…全不要）。
@@ -1134,31 +1587,224 @@ class Capture:
             print("    下次想保留明细排查，加 --keep-all")
 
     # ------------------------------------------------------------- 入口
-    def run(self) -> int:
+    def assess(self, d):
+        """One read-only gate shared by the window and final launch check."""
+        def block(status,reason,step):
+            return Assessment(d,status,reason,step)
+
+        retry="等实例启动完成后重新检测，或改选其他可用实例。"
+        if d.connection in ("unauthorized","authorizing"):
+            return block("等待授权","ADB 尚未获得这台实例的授权。","核实连接的是自己的电脑和实例，再处理授权提示并重新检测。")
+        if d.connection!="device":
+            return block("未连接","ADB 连接已离线。","检查模拟器是否运行，恢复原有的本机 ADB 连接后重新检测。")
+        if d.issue or not d.sdk or d.emulator=="冲突":
+            return block("无法判断",d.issue or ("实例身份不一致" if d.emulator=="冲突" else "未能读取系统 SDK 版本"),retry)
+        if d.sdk<MIN_REVERSE_SDK:
+            return block("系统不支持",f"SDK 低于 {MIN_REVERSE_SDK}，无法使用所需的反向端口映射。","请选择已通过检测的实例。仅更换 Android 版本不能保证可用。")
+        if not d.key or d.key=="unknown":
+            return block("未识别游戏","未找到能识别的 FGO 客户端。","核对游戏所在实例和渠道，再重新检测。")
+        try:
+            old=self._idle_proxy(d)
+        except guide.Problem as exc:
+            return block(*exc.details)
+        except RuntimeError as exc:
+            if "已有代理" in str(exc):
+                return block("配置冲突","检测到已有代理或自动配置，已保留原设置。","不要清除原代理。请选用其他空闲实例。")
+            return block("无法判断","无法读取代理设置。",retry)
+        try:
+            self._check_platform(d)
+        except guide.Problem as exc:
+            return block(*exc.details)
+        except RuntimeError as exc:
+            code=str(exc).split(" ",1)[0]
+            reason={
+                "CA_MISSING":"工具缺少公开证书。",
+                "CA_INVALID":"工具证书不能用于签发。",
+                "CA_TIME":"证书有效期或系统时间异常。",
+                "CA_PAIR_MISSING":"工具缺少配套的证书配置。",
+                "CA_PAIR_INVALID":"工具的证书配置不匹配。",
+                "CA_STORE":"无法确认系统证书来源。",
+                "CA_NOT_FOUND":"系统中未确认匹配的可信证书。",
+            }.get(code)
+            if not reason:
+                return block("无法判断","暂时无法检查系统信任条件。",retry)
+            step="核对电脑和实例的时间后重新检测。" if code=="CA_TIME" else "请改选可用实例，无需降级或改证书。"
+            return block("证书条件不足",reason+" 即使能正常联网，当前也无法抓取游戏数据。",step)
+        except Exception:
+            return block("无法判断","证书检查未完成。",retry)
+        try:
+            if self._route(d):
+                return block("端口占用","所需的反向映射已被占用。","保留现有映射，等待原任务结束后重新检测。")
+            if "nc" not in self._checked(d,"shell","toybox").split():
+                return block("缺少组件","未检测到网络自检组件 nc。","选择具备网络自检能力的实例。")
+            if not d.existing_trust and self._ca_mounted(d):
+                return block("配置冲突","检测到已有的证书挂载。","请先核对之前的任务是否已收尾，不要自行清除。")
+        except guide.Problem as exc:
+            return block(*exc.details)
+        except (RuntimeError,OSError):
+            return block("无法判断","未能核实映射或网络自检能力。",retry)
+        d.previous_proxy=old
+        if d.existing_trust:
+            return Assessment(d,"可继续","已有证书配置匹配，此路径无需 Root。","实际游戏信任情况以运行结果为准。",True)
+        if d.root:
+            return Assessment(d,"可继续","该路径需要 Root，当前 ADB 已具备 Root。","启动将使用原有临时挂载流程，请先保存游戏进度。",True)
+        return Assessment(d,"可继续","该路径需要 ADB Root，启动时确认权限。",
+                          "点击开始后按原流程检查权限及临时挂载条件。",True)
+
+    def scan(self,connect=False):
+        self.journal.add("SCAN","检测")
+        rows=self._scan(connect)
+        self.journal.scan(rows)
+        return rows
+
+    def _scan(self,connect=False):
+        self.passive=not connect
+        self.devices.clear()
+        try:
+            self.adb=self._adb()
+            self.discover()
+        except guide.Problem as exc:
+            return [Assessment(Device(""),*exc.details)]
+        except (SystemExit,Exception) as exc:
+            reason="没有找到 ADB 程序。" if isinstance(exc,SystemExit) else "ADB 服务没有正常响应。"
+            return [Assessment(Device(""),"无法连接",reason,"确认安装包完整，检查本机 ADB 服务后重新检测。")]
+        if not self.devices:
+            if self.refused:
+                return [Assessment(Device(""),"连接未建立","探测到的本机端口拒绝了连接，未确认是哪台实例。",guide.CONNECT)]
+            return [Assessment(Device(""),"未连接","电脑端 ADB 可用，暂未发现设备，原因未确认。",guide.CONNECT)]
+        result=[]
+        port=self.args.port_base
+        for d in self.devices:
+            try:
+                d.port=free_port(port)
+                row=self.assess(d)
+                if row.ready:
+                    port=d.port+1
+                result.append(row)
+            except RuntimeError as exc:
+                result.append(Assessment(d,*guide.explain(exc,"启动复查")))
+            except Exception:
+                result.append(Assessment(d,"无法判断","检查未能完成。","检查端口和实例状态后重新检测。"))
+        return result
+
+    def step(self,d,phase):
+        self.current,self.phase=d,phase
+        self.journal.add("STEP",phase,d)
+        if self.cancel and self.cancel.is_set():
+            raise KeyboardInterrupt
+        if self.send and d:
+            self.note(d,phase,"正在"+phase+"。","完成后自动进入下一步。")
+        elif self.send:
+            self.send(("phase","正在"+phase+"，请稍候。"))
+
+    def note(self,d,status,reason,action):
+        if status!=self.phase:
+            self.journal.status(status,"保存文件" if status not in ("等待数据","仍在等待") else self.phase,d)
+        if self.send:
+            self.send(("row",d.serial,status,reason,action))
+        print("[i] %s %s · %s · %s %s %s" % (d.instance,d.display,self.phase,status,reason,action))
+
+    def desktop(self,picked,send,cancel):
+        session=Capture(copy.copy(self.args))
+        session.journal=self.journal
+        session.passive=True
+        session.send,session.cancel=send,cancel
+        return session.execute(picked)
+
+    def run(self):
+        picked=None
+        if len(sys.argv)==1:
+            from compat_ui import choose
+            picked=choose(self.scan,CANDIDATE)
+            if not picked:
+                print("已退出检测。")
+                return 0
+        return self.execute(picked)
+
+    def execute(self,picked):
+        failure=None
+        self.journal.add("START","启动复查")
+        rc=1
+        try:
+            rc=self._session(picked)
+        except KeyboardInterrupt:
+            if not self.cancel or not self.cancel.is_set():
+                self.journal.add("STOP",self.phase,self.current)
+            rc=130
+        except (Exception,SystemExit) as exc:
+            failure=guide.explain(exc,self.phase)
+            if not self.reported_failure:
+                self.journal.status(failure[0],self.phase,self.current)
+            code=str(exc).split(" ",1)[0]
+            prefix=code if re.fullmatch("CA_[A-Z_]+",code) else ""
+            who=self.current.instance+" "+self.current.display if self.current else "本次任务"
+            print("[!]",who,self.phase,prefix,*failure)
+            if failure[0]=="客户端缺失":
+                rc=2
+        if self.send:
+            for row in picked:
+                d=row.device
+                key=d.serial
+                failed=self.current is None or self.current.serial==key
+                if failure and failed:
+                    status,reason,action=failure
+                    reason=self.phase+" · "+reason
+                elif key in self.file_errors:
+                    status,reason,action=self.file_errors[key]
+                elif key in self.exported:
+                    status,reason,action="已生成","本次导入文件通过格式和复制检查。","请在 Chaldea 中自行导入，尚未验证导入结果。"
+                else:
+                    status,reason,action="已停止","本次未确认导入文件。",guide.RETRY
+                    if failure:
+                        reason="同批任务未能完成，本实例未确认导出。"
+                    elif not rc and self.started:
+                        reason="已结束等待，未收到可确认的文件。"
+                if key in self.restore_errors or self.engine_uncertain:
+                    detail="、".join(self.restore_errors.get(key,[]))
+                    if self.engine_uncertain:
+                        detail+=("、" if detail else "")+"引擎退出"
+                    reason=detail+"未确认。"+reason
+                    status,action="恢复待核对",guide.RESTORE
+                path=""
+                if key in self.exported and key in self.records:
+                    _,dest,_,region=self.records[key]
+                    path=str(dest.absolute())
+                    reason+="  区服："+(region or "请按本人账号核对")
+                self.journal.add(("OK" if key in self.verified else "FILE") if path else "NONE","结果",d)
+                self.send(("result",key,status,reason,action,path))
+            if not self.touched and not self.restore_errors and not self.engine_uncertain:
+                self.journal.add("IDLE","收尾")
+            self.journal.add("DONE","结果")
+            self.send(("done",rc,bool(self.restore_errors or self.engine_uncertain),self.touched))
+        return rc
+
+    def _session(self,picked):
+        interactive=picked is not None
+        selected={}
+        if interactive:
+            selected={r.device.serial:r.identity() for r in picked if r.ready}
+            if not selected or len(selected)!=len(picked):
+                raise RuntimeError("实例选择无效，未启动。")
+            self.args.serial=list(selected)
+            self.args.map=",".join(r.device.serial+"="+r.device.key for r in picked if len(r.device.choices)>1)
+            self.devices.clear()
         self.adb = self._adb()
         print("[i] adb: %s" % self.adb.path)
 
         self.discover()
         self.show_devices()
+        if selected and (set(selected)!={d.serial for d in self.devices} or any(d.issue for d in self.devices)):
+            raise RuntimeError("所选实例连接已变化，请重新检测。")
         if self.args.list:
             return 0
         if not self.devices:
             return 1
-        if not FROZEN:
-            print("[i] mitmdump: %s" % self.mitmdump)
-
-        # root
-        for device in self.devices:
-            device.root = self.adb.root(device.serial)
-        for device in self.devices:
-            if device.key and not device.root:
-                print("[!] %s 拿不到 root，系统证书装不进去；华为/日服这类 targetSdk≥24 的包会抓不到 HTTPS。"
-                      % device.serial)
-
         self.assign()
         targets = [d for d in self.devices if d.key and d.port]
+        if self.args.serial and not (self.args.dry_run or self.args.only) and set(self.args.serial)!={d.serial for d in targets}:
+            raise RuntimeError("指定的实例未能全部识别，请重新检测。")
         if not targets:
-            print("[!] 没有可抓的目标设备。用 --map <序列号>=jp|bilibili|huawei 指定。")
+            print("[!] 没有匹配的目标。请核对连接、已安装的游戏和渠道，再运行 --list。")
             return 1
 
         print("\n抓包计划：")
@@ -1166,59 +1812,77 @@ class Capture:
             print("  %-10s %-18s 端口 %d -> %s" % (device.display, device.serial, device.port, device.outdir))
         if self.args.dry_run:
             return 0
+        if not interactive and not self.args.check_trust and self.args.serial and not self.args.start:
+            print("开始会临时改变目标实例的全局代理，旧系统可能会使用原有证书挂载流程。")
+            if not sys.stdin or not sys.stdin.isatty() or input("确认开始请键入 START，回车取消 > ").strip() != "START":
+                print("已取消，未更改代理或证书。")
+                return 0
+        if not FROZEN and not self.args.check_trust:
+            print("[i] mitmdump: %s" % self.mitmdump)
 
-        cert = self.ensure_ca()
-        self.write_engine_config()
-        cert_hash = self.cert_hash(cert)
-        print("\n[i] 根证书：%s（Android 哈希 %s.0）" % (cert, cert_hash))
+        if (len({d.binding or ("serial",d.serial) for d in targets}) != len(targets)
+                or len({d.serial for d in targets}) != len(targets)
+                or len({d.outdir for d in targets}) != len(targets)):
+            raise RuntimeError("目标或输出目录重复")
+        for d in targets:
+            self.step(d,"启动复查")
+            if d.emulator == "冲突":
+                raise RuntimeError("目标实例品牌线索冲突，停止")
+            if self.args.check_trust:
+                self.flags[d.serial] = {"old": self._idle_proxy(d)}
+                self._check_platform(d)
+                continue
+            check=self.assess(d)
+            if not check.ready:
+                raise guide.Problem(check.status,check.reason,check.next_step)
+            if selected and selected.get(d.serial)!=check.identity():
+                raise RuntimeError("实例或系统已变化，未启动。请重新检测。")
+            self.flags[d.serial]={"old":d.previous_proxy}
+        if self.args.check_trust:
+            if not all(d.existing_trust for d in targets):
+                print("[!] 旧系统路径无法只读确认已有信任，未做任何安装。")
+                return 1
+            print("[i] 仅完成配置检查，未运行抓包。")
+            return 0
+        self.step(None,"启动复查")
+        self._revalidate(targets)
+        self._prepare_output(targets)
+        for d in targets:
+            if not d.existing_trust:
+                self.step(d,"权限确认")
+                if not self.adb.root(d.serial):
+                    raise guide.Problem("Root 未确认","当前 ADB 权限不足。",guide.ROOT)
+                if self._ca_mounted(d):
+                    raise guide.Problem("配置冲突","已存在挂载，未继续。","请核对前次任务的收尾结果。")
+        if any(not d.existing_trust and not d.root for d in targets):
+            self._revalidate(targets)
 
-        ok_devices = []
-        for device in targets:
-            installed = self.install_ca(device, cert, cert_hash)
-            print("    %-10s 系统证书 %s" % (device.display, "已挂载" if installed else "安装失败"))
-            if not installed:
-                print("      → 该服抓不到 HTTPS。可在模拟器设置里确认「root 权限」已开启。")
-            self.setup_proxy(device)
-            self.stop_game(device)
-            self.start_engine(device)
-            ok_devices.append(device)
-        self.devices = ok_devices
-
-        print("""
-==================== 开始抓包 ====================
-现在去三个模拟器里打开 FGO，**进到出现地球仪 / 公告页**（登录完成即可）。
-· 每抓到一个服，会立刻复制进「导入文件/」，中途关窗口也不会丢
-· 三个服都拿到后会自动停止；也可以随时按 Ctrl+C
-· 输出目录：%s
-=================================================""" % self.run_dir)
-
-        deadline = time.time() + self.args.duration if self.args.duration else None
-        auto_stop = self.args.auto_stop or len(sys.argv) == 1
-        last = 0.0
+        self.step(None,"证书检查")
+        self.started = False
         try:
-            while True:
-                now = time.time()
-                if deadline and now > deadline:
-                    print("\n[i] 到达 --duration 时间，停止抓包")
-                    break
-                # 抓到就落盘：任何一个服先完成，文件先出现在 导入文件/ 里
-                for label, dest, size in self.export_ready():
-                    print("\n[★] %s 已导出：%s（%.1f MB）—— 现在关窗口也不会丢"
-                          % (label, dest.name, size / 1024 / 1024))
-                if auto_stop and now - last >= 3 and self.all_exported():
-                    print("\n[i] 三个服的导入文件都拿到了，自动停止")
-                    break
-                if now - last >= 5:
-                    print("\n--- %s ---" % datetime.now().strftime("%H:%M:%S"))
-                    for line in self.monitor_once():
-                        print(line)
-                    last = now
-                time.sleep(1.0)
+            self._capture(targets)
         except KeyboardInterrupt:
+            if not self.cancel or not self.cancel.is_set():
+                self.journal.add("STOP",self.phase,self.current)
             print("\n[i] 收到 Ctrl+C")
+            return 130
+        except (Exception,SystemExit) as exc:
+            self.journal.status(guide.explain(exc,self.phase)[0],self.phase,self.current)
+            self.reported_failure=True
+            raise
         finally:
-            self.shutdown()
-
+            self.touched=any(any(k in state for k in ("reverse","proxy","ca")) for state in self.flags.values())
+            try:
+                self.shutdown(self.started)
+            except (Exception,SystemExit,KeyboardInterrupt):
+                self.journal.add("END05","收尾")
+                self.engine_uncertain=True
+                self.reported_failure=False
+                self.phase="收尾"
+                self.current=None
+                raise
+        if self.cleanup_failed:
+            return 1
         print("\n[i] 完成。结果在：%s" % self.run_dir)
         for device in self.devices:
             summary = device.outdir / "summary.md"
@@ -1226,15 +1890,79 @@ class Capture:
                 print("    %s -> %s" % (device.display, summary))
         return 0
 
+    def _capture(self, targets):
+        cert = (CONFDIR / "mitmproxy-ca-cert.pem" if any(d.existing_trust for d in targets)
+                else self.ensure_ca())
+        self.write_engine_config()
+        cert_hash = self.cert_hash(cert) if any(not d.existing_trust for d in targets) else None
+
+        for device in targets:
+            self.step(device,"证书检查")
+            if not device.existing_trust:
+                self.flags[device.serial]["ca"] = True
+                if not self.install_ca(device, cert, cert_hash):
+                    raise RuntimeError("证书步骤失败，未切换代理")
+            self.step(device,"启动引擎")
+            self.start_engine(device)
+            self._prepare_route(device)
+        for device in targets:
+            self.step(device,"配置代理")
+            self.setup_proxy(device)
+        for device in targets:
+            self.step(device,"准备游戏")
+            self.stop_game(device)
+        self.started = True
+        self.began=time.monotonic()
+        self.phase="运行检查"
+        for d in targets:
+            self.note(d,"等待数据","已就绪，请在该实例正常进入游戏，直到公告页。","收到目标文件后会自动核验。")
+
+
+        print("""
+==================== 开始抓包 ====================
+现在去目标模拟器里打开 FGO，**进到出现地球仪 / 公告页**（登录完成即可）。
+· 停止请按一次 Ctrl+C 并等待收尾，不要直接关闭窗口
+· 无参数运行时目标服全部导出后会自动停止
+· 输出目录：%s
+=================================================""" % self.run_dir)
+
+        deadline = time.time() + self.args.duration if self.args.duration else None
+        auto_stop = self.args.auto_stop or len(sys.argv) == 1
+        last = 0.0
+        while True:
+            if self.cancel and self.cancel.is_set():
+                break
+            now = time.time()
+            if deadline and now > deadline:
+                print("\n[i] 到达 --duration 时间，停止抓包")
+                break
+            for device in targets:
+                self.current=device
+                if device.engine.poll() is not None:
+                    raise RuntimeError("引擎已退出，停止并还原")
+                if now - last >= 5:
+                    self._check_route(device)
+                    if not self._listening(device):
+                        raise RuntimeError("引擎监听丢失")
+            self.current=None
+            for label, dest, size in self.export_ready():
+                print("\n[★] %s 已导出：%s（%.1f MB）" % (label, dest.name, size / 1024 / 1024))
+            if auto_stop and now - last >= 3 and self.all_exported():
+                print("\n[i] 目标服已导出，自动停止")
+                break
+            if now - last >= 5:
+                print("\n--- %s ---" % datetime.now().strftime("%H:%M:%S"))
+                for line in self.monitor_once():
+                    print(line)
+                last = now
+            if self.cancel:
+                self.cancel.wait(1)
+            else:
+                time.sleep(1.0)
+
     def clean(self) -> int:
-        self.adb = self._adb()
-        self.discover()
-        self.show_devices()
-        for device in self.devices:
-            self.adb.root(device.serial)
-            self.restore(device, unmount_ca=True)
-            print("[i] %s 代理/证书已清理" % device.serial)
-        return 0
+        print("[!] 无法确认上次运行的原配置和归属，未改动任何实例。请按原设置核对。")
+        return 1
 
 
 # ----------------------------------------------------------------- 日志
@@ -1295,16 +2023,28 @@ def start_logging() -> None:
         pass
 
 
-def install_excepthook() -> None:
-    import traceback
+def emergency():
+    message="程序异常，未确认收尾。请核对代理和联网。\n"+journal.fallback("APP04")
+    if NO_WINDOW:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None,message,"FGOCapture",16)
+    else:
+        print(message,file=sys.stderr)
 
+def install_excepthook() -> None:
+    import threading
     def hook(exc_type, exc, tb):
-        traceback.print_exception(exc_type, exc, tb)
-        print("\n[!] 程序异常退出。日志在 exe 旁边的 logs\\ 目录，把它发给作者即可定位。")
+        if exc_type not in (KeyboardInterrupt,SystemExit):
+            emergency()
 
     sys.excepthook = hook
+    threading.excepthook=lambda args:hook(args.exc_type,None,None)
 
 def _prepare_console() -> None:
+    if NO_WINDOW:
+        import ctypes
+        ctypes.windll.kernel32.SetErrorMode(0x8001)
+        return
     """让中文在任何代码页下都能正常显示（exe 双击运行时尤其重要）。"""
     if os.name == "nt":
         try:
@@ -1336,8 +2076,13 @@ def _mitmdump_role(args: List[str]) -> int:
 
 
 def main() -> int:
+    global journal
+    journal=diagnostics.Journal(HERE)
     _prepare_console()
     argv = sys.argv[1:]
+    if argv == ["--version"]:
+        print("FGOCapture", CANDIDATE)
+        return 0
     if argv[:1] != ["--mitmdump"]:   # 抓包引擎子进程不写日志，避免三份
         install_excepthook()
         start_logging()
@@ -1352,11 +2097,17 @@ def main() -> int:
     parser.add_argument("--adb", help="adb.exe 路径")
     parser.add_argument("--out", help="输出根目录（默认 out/<时间戳>）")
     parser.add_argument("--port-base", type=int, default=8081, help="起始代理端口")
+    parser.add_argument("--adb-version", action="store_true", help="只检查本地 ADB 版本，不连接设备")
     parser.add_argument("--only", help="只抓这些服，逗号分隔：jp,bilibili,huawei")
+    parser.add_argument("--serial", action="append", help="仅选择 --list 列出的实例，可重复")
+    parser.add_argument("--start", action="store_true", help="确认启动抓包，搭配 --serial 使用")
+    parser.add_argument("--check-trust", action="store_true", help="单实例只读检查现有信任配置，不启动引擎或游戏")
+    parser.add_argument("--network-test", action="store_true", help="指定单个在线实例，仅合成 HTTP，不切换系统代理")
+    parser.add_argument("--test-web", action="store_true", help="诊断时额外转发 Microsoft 联网检查 HEAD")
     parser.add_argument("--map", help="手动映射：emulator-5554=jp,emulator-5556=bilibili")
     parser.add_argument("--list", action="store_true", help="只列出设备识别结果")
-    parser.add_argument("--dry-run", action="store_true", help="只打印计划，不做任何修改")
-    parser.add_argument("--clean", action="store_true", help="清理代理设置与系统证书")
+    parser.add_argument("--dry-run", action="store_true", help="发现设备并打印计划，不请求 root 或写代理")
+    parser.add_argument("--clean", action="store_true", help="已停用跨会话清理，避免误删原配置")
     parser.add_argument("--launch", action="store_true", help="先用 ldconsole 启动物理实例")
     parser.add_argument("--duration", type=int, default=0, help="抓多少秒后自动停（0=一直抓）")
     parser.add_argument("--flow-dump", action="store_true", help="额外写 traffic.flow（可用 mitmweb 打开）")
@@ -1369,20 +2120,34 @@ def main() -> int:
     parser.add_argument("--keep-all", action="store_true",
                         help="抓完保留全部中间文件；默认只留「导入文件」")
     args = parser.parse_args()
+    if args.check_trust and (len(args.serial or []) != 1 or args.start or args.network_test
+                             or args.launch or args.clean or args.dry_run or args.list or args.map):
+        parser.error("--check-trust 必须指定单个 --serial，不能与启动、映射或其他模式混用")
+    if args.test_web and not args.network_test:
+        parser.error("联网诊断选项只允许与 --network-test 联用")
+    if args.launch and (args.list or args.dry_run or args.serial):
+        parser.error("只读检查或指定实例时不能联用 --launch")
 
     capture = Capture(args)
+    capture.journal=journal
     try:
+        if args.adb_version:
+            adb=capture._adb()
+            where="内置" if Path(adb.path).parent==RES_DIR/"adb" else "所选"
+            print(where+" ADB "+adb.version)
+            return 0
+        if args.network_test:
+            return capture.network_test()
         return capture.clean() if args.clean else capture.run()
     except KeyboardInterrupt:
-        return 0
+        return 130
     except SystemExit:
         raise
     except Exception as exc:
-        print("[!] 出错：%r" % exc)
-        try:
-            capture.shutdown()
-        except Exception:
-            pass
+        if NO_WINDOW:
+            emergency()
+        else:
+            print("[!] 出错：%r" % exc)
         return 1
 
 
